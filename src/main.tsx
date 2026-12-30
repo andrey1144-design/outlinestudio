@@ -499,6 +499,7 @@ function App(){
         <button className="secondary" disabled={busy} onClick={()=>void checkConnection(false)}>Проверить подключение</button>
         {state?.telegram.mode==='webhook'&&<button className="secondary" disabled={busy||!state.telegram.configured} onClick={()=>void setupWebhook()}>Установить webhook</button>}
         {state?.telegram.mode==='webhook'&&<button className="secondary" disabled={busy||!state.telegram.configured} onClick={()=>{setBusy(true);api('/telegram/miniapp','POST',{}).then(()=>setResult('Кнопка «Студия» добавлена в меню бота')).catch(e=>setResult(e.message)).finally(()=>setBusy(false));}}>Подключить Mini App к боту</button>}
+        {state?.telegram.mode==='webhook'&&<button className="secondary" onClick={()=>{setBusy(true);api('/telegram/diagnostics').then(r=>setResult(r.events.length?r.events.map((e:any)=>e.created_at+' · '+e.stage+' · '+e.detail).join('\n'):'Нажмите кнопку экрана в Telegram и повторите проверку.')).catch(e=>setResult(e.message)).finally(()=>setBusy(false));}}>Диагностика экранов</button>}
         <label className="field">Канал<input value={channel} onChange={e=>setChannel(e.target.value)} placeholder="@username или -100…"/></label>
         <button className="secondary" disabled={busy||!channel.trim()} onClick={()=>{localStorage.setItem('rich-channel',channel);void checkConnection(true);}}>Проверить права канала</button>
         {result&&<div className="result">{result}</div>}</div></main>}

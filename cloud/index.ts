@@ -269,11 +269,20 @@ async function channel(e:Env,chatId:string){
   if(member.status!=='creator'&&!(member.status==='administrator'&&member.can_post_messages))fail('Добавьте бота в администраторы с правом публикации');
   return {bot:bot.username,chatId:String(chat.id),title:chat.title,canPost:true};
 }
+async function traceScreen(e:Env,stage:string,detail:string){
+  try{
+    await e.DB.batch([
+      sql(e,'INSERT INTO screen_diagnostics(created_at,stage,detail) VALUES(?,?,?)',now(),stage,detail.slice(0,250)),
+      sql(e,'DELETE FROM screen_diagnostics WHERE id NOT IN (SELECT id FROM screen_diagnostics ORDER BY id DESC LIMIT 100)')
+    ]);
+  }catch{/* diagnostics must not interrupt delivery */}
+}
 async function callback(e:Env,q:any,origin:string){
-  const answer=async(text?:string)=>{try{await tg(e,'answerCallbackQuery',{callback_query_id:q.id,...(text?{text}:{})});}catch{/* expired */}};
-  if(!q?.id||!q?.from?.id||!q?.message||!/^rp:[0-9a-f]{32}$/i.test(q.data||'')){if(q?.id)await answer('Кнопка недоступна');return;}
+  const answer=async(text?:string)=>{try{await tg(e,'answerCallbackQuery',{callback_query_id:q.id,...(text?{text,show_alert:true}:{})});}catch{/* expired */}};
+  const reject=async(stage:string,text:string)=>{await traceScreen(e,stage,'Переход отклонён');if(q?.id)await answer(text);};
+  if(!q?.id||!q?.from?.id||!q?.message||!/^rp:[0-9a-f]{32}$/i.test(q.data||'')){await reject('invalid_query','Кнопка недоступна');return;}
   const m=await sql(e,'SELECT * FROM callbacks WHERE data=?',q.data).first<any>();
-  if(!m){await answer('Кнопка устарела');return;}
+  if(!m){await reject('missing_mapping','Кнопка устарела. Обновите публикацию в студии.');return;}
   const p=await project(e,m.project_id), chat=String(q.message.chat?.id||'');
   const ephemeral=typeof q.message.ephemeral_message_id==='number';
   const view=ephemeral?await sql(e,'SELECT * FROM view_origins WHERE chat_id=? AND ephemeral_id=? AND user_id=?',chat,q.message.ephemeral_message_id,q.from.id).first<any>():null;
@@ -283,24 +292,32 @@ async function callback(e:Env,q:any,origin:string){
   const validView=view?view.project_id===m.project_id:!!valid;
   const doc=ephemeral?(view?.document==='main'?p?.main:p?.ephemeral):p?.main;
   const b=doc?.blocks.find(b=>b.id===m.button_id&&b.type==='button'&&(b.action==='ephemeral'||b.action==='screen'));
-  if(!validView||!b||!p||b.target!==m.target_id){await answer('Кнопка недоступна');return;}
+  if(!validView||!b||!p||b.target!==m.target_id){await reject('invalid_origin','Кнопка недоступна. Обновите публикацию в студии.');return;}
   const target=b.action==='screen'?await project(e,m.target_id):p;
   const targetDoc=b.action==='screen'?target?.main:target?.ephemeral;
-  if(!target||!targetDoc||(b.action==='ephemeral'&&targetDoc.id!==m.target_id)){await answer('Экран недоступен');return;}
-  const answered=answer();
-  const c=await compile(e,targetDoc,origin);
-  const document=b.action==='screen'?'main':'ephemeral';
-  if(ephemeral && (view || b.action==='screen')){
-    await sendRich(e,{chat_id:chat,receiver_user_id:q.from.id,ephemeral_message_id:q.message.ephemeral_message_id,rich_message:c.rich_message},c.files,'editEphemeralMessageText');
-    await sql(e,'INSERT OR REPLACE INTO view_origins VALUES(?,?,?,?,?)',chat,q.message.ephemeral_message_id,q.from.id,target.id,document).run();
-    await answered;
-    return;
+  if(!target||!targetDoc||(b.action==='ephemeral'&&targetDoc.id!==m.target_id)){await reject('missing_target','Экран недоступен');return;}
+  let stage='compile';
+  try{
+    const c=await compile(e,targetDoc,origin);
+    const document=b.action==='screen'?'main':'ephemeral';
+    if(ephemeral && (view || b.action==='screen')){
+      stage='edit_ephemeral';
+      await sendRich(e,{chat_id:chat,receiver_user_id:q.from.id,ephemeral_message_id:q.message.ephemeral_message_id,rich_message:c.rich_message},c.files,'editEphemeralMessageText');
+      await sql(e,'INSERT OR REPLACE INTO view_origins VALUES(?,?,?,?,?)',chat,q.message.ephemeral_message_id,q.from.id,target.id,document).run();
+    }else{
+      stage='send_ephemeral';
+      const result=await sendRich(e,{rich_message:c.rich_message,ephemeral_message_parameters:{callback_query_id:q.id,...(!ephemeral?{replace_callback_query_message:b.action==='screen'||!!b.replace}:{})}},c.files);
+      if(typeof result?.ephemeral_message_id!=='number')throw Error('Telegram не вернул ID персонального сообщения');
+      await sql(e,'INSERT OR REPLACE INTO view_origins VALUES(?,?,?,?,?)',chat,result.ephemeral_message_id,q.from.id,target.id,document).run();
+      await rememberMedia(e,c.mediaRefs,result);
+    }
+    await answer();
+    await traceScreen(e,stage+'_ok','Telegram принял запрос');
+  }catch(error){
+    const message=error instanceof Error?error.message:'Ошибка';
+    await traceScreen(e,stage+'_error',e.TELEGRAM_BOT_TOKEN?message.replaceAll(e.TELEGRAM_BOT_TOKEN,'[скрыто]'):message);
+    await answer('Не удалось открыть экран. Проверьте диагностику в студии.');
   }
-  const result=await sendRich(e,{rich_message:c.rich_message,ephemeral_message_parameters:{callback_query_id:q.id,...(!ephemeral?{replace_callback_query_message:b.action==='screen'||!!b.replace}:{})}},c.files);
-  await answered;
-  await rememberMedia(e,c.mediaRefs,result);
-  if(typeof result?.ephemeral_message_id==='number')
-    await sql(e,'INSERT OR REPLACE INTO view_origins VALUES(?,?,?,?,?)',chat,result.ephemeral_message_id,q.from.id,target.id,document).run();
 }
 function fileKind(bytes:Uint8Array):{ext:string;mime:string}|null {
   const s=(a:number,b:number)=>String.fromCharCode(...bytes.slice(a,b));
@@ -375,6 +392,10 @@ export default {
         if(path==='/api/version'&&req.method==='GET'){
           const row=await sql(e,'SELECT updated_at FROM projects WHERE id=?',url.searchParams.get('id')||'').first<{updated_at:string}>();
           return row?json({updatedAt:row.updated_at}):json({error:'Проект не найден'},404);
+        }
+        if(path==='/api/telegram/diagnostics'&&req.method==='GET'){
+          const events=await sql(e,'SELECT created_at,stage,detail FROM screen_diagnostics ORDER BY id DESC LIMIT 20').all();
+          return json({events:events.results});
         }
         if(path==='/api/state'&&req.method==='GET'){
           await seed(e);
