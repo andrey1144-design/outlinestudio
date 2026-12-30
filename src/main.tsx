@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Layers3, LayoutGrid, PenLine, History, Settings2, Plus, ChevronRight, ChevronDown, Send, Eye, FileText, LockKeyhole, Check, Cloud, CircleHelp, MoreHorizontal, GripVertical, Heading, Type, Quote, List, Code2, Minus, Image as ImageIcon, Video, AudioLines, MousePointer2, Bold, Italic, Underline, Strikethrough, Link2, ArrowUp, ArrowDown, Trash2, Upload, ExternalLink, ShieldCheck, X, Menu, AlertCircle, Smartphone, Search, Bot } from 'lucide-react';
 import type { Block, BlockType, Project, Publication } from '../shared/model.js';
+import { textTypes, mediaTypes, galleryTypes } from '../shared/model.js';
 import './style.css';
 
 type Page='editor'|'projects'|'history'|'settings';
@@ -9,24 +10,65 @@ type Doc='main'|'ephemeral';
 type State={projects:Project[];history:Publication[];telegram:{configured:boolean;mode:string}};
 const uid=()=>crypto.randomUUID();
 const telegramApp=()=> (window as any).Telegram?.WebApp;
-const initData=()=>String(telegramApp()?.initData||'');
-function PrivateMedia({src,kind='image',alt=''}:{src:string;kind?:'image'|'video'|'audio';alt?:string}){
+const initData=()=>String(telegramApp()?.initData||new URLSearchParams(location.hash.slice(1)).get('tgWebAppData')||'');
+type Resource={promise:Promise<string>;url?:string;users:number};
+const resources=new Map<string,Resource>();
+function acquireResource(src:string){
+  const key=initData()+'|'+src;
+  let entry=resources.get(key);
+  if(!entry){
+    const item:Resource={users:0,promise:Promise.resolve('')};
+    item.promise=fetch(src,{headers:initData()?{'X-Telegram-Init-Data':initData()}:{}}).then(r=>{if(!r.ok)throw Error('Медиа недоступно');return r.blob();}).then(blob=>item.url=URL.createObjectURL(blob)).catch(e=>{resources.delete(key);throw e;});
+    resources.set(key,item);entry=item;
+  }
+  entry.users++;
+  return {promise:entry.promise,release:()=>{
+    entry!.users=Math.max(0,entry!.users-1);
+    if(resources.size>48)for(const [k,v] of resources){if(resources.size<=48)break;if(!v.users&&v.url){URL.revokeObjectURL(v.url);resources.delete(k);}}
+  }};
+}
+function decorateEmoji(root:HTMLElement){
+  let active=true;
+  const handles:ReturnType<typeof acquireResource>[]=[];
+  for(const node of root.querySelectorAll<HTMLElement>('[data-emoji-id]')){
+    const id=node.dataset.emojiId||'';if(!/^\d{1,20}$/.test(id))continue;
+    const h=acquireResource('/api/emoji/'+id);handles.push(h);
+    h.promise.then(url=>{if(active&&node.isConnected){node.style.backgroundImage='url("'+url+'")';node.classList.add('emoji-image');}}).catch(()=>{});
+  }
+  return ()=>{active=false;handles.forEach(h=>h.release());};
+}
+function Formatted({html,className}:{html:string;className?:string}){
+  const ref=useRef<HTMLDivElement>(null);
+  useEffect(()=>ref.current?decorateEmoji(ref.current):undefined,[html]);
+  return <div ref={ref} className={className} dangerouslySetInnerHTML={{__html:cleanHtml(html)}}/>;
+}
+function EmojiIcon({id}:{id:string}){
+  const ref=useRef<HTMLSpanElement>(null);
+  useEffect(()=>ref.current?decorateEmoji(ref.current):undefined,[id]);
+  return /^\d{1,20}$/.test(id)?<span ref={ref}><span data-emoji-id={id}>🙂</span></span>:null;
+}
+function PrivateMedia({src,kind='image',alt=''}:{src:string;kind?:'image'|'video'|'audio'|'document';alt?:string}){
   const [url,setUrl]=useState('');
+  const ref=useRef<HTMLSpanElement>(null);
   useEffect(()=>{
-    let active=true,objectUrl='';
+    let active=true,handle:ReturnType<typeof acquireResource>|undefined,observer:IntersectionObserver|undefined;
+    setUrl('');
     if(!initData()||!src.startsWith('/media/')){setUrl(src);return;}
-    fetch(src,{headers:{'X-Telegram-Init-Data':initData()}}).then(r=>{if(!r.ok)throw Error();return r.blob();}).then(blob=>{
-      if(active){objectUrl=URL.createObjectURL(blob);setUrl(objectUrl);}
-    }).catch(()=>{});
-    return ()=>{active=false;if(objectUrl)URL.revokeObjectURL(objectUrl);};
+    const load=()=>{if(handle)return;handle=acquireResource(src);handle.promise.then(u=>{if(active)setUrl(u);}).catch(()=>{});};
+    if('IntersectionObserver' in window&&ref.current){observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting)){load();observer?.disconnect();}},{rootMargin:'500px'});observer.observe(ref.current);}else load();
+    return ()=>{active=false;observer?.disconnect();handle?.release();};
   },[src]);
-  return !url?null:kind==='image'?<img src={url} alt={alt}/>:kind==='video'?<video src={url} controls/>:<audio src={url} controls/>;
+  return <span ref={ref} className={'private-media '+(!url?'media-pending':'')}>{!url?null:kind==='image'?<img src={url} alt={alt} loading="lazy" decoding="async"/>:kind==='document'?<a href={url} target="_blank" rel="noreferrer">📄 {alt||'Документ'}</a>:kind==='video'?<video src={url} controls preload="metadata"/>:<audio src={url} controls preload="none"/>}</span>;
 }
 const meta:Record<BlockType,{label:string;icon:React.ElementType}> = {
   heading:{label:'Заголовок',icon:Heading},text:{label:'Текст',icon:Type},quote:{label:'Цитата',icon:Quote},
   list:{label:'Список',icon:List},code:{label:'Код',icon:Code2},divider:{label:'Разделитель',icon:Minus},
   image:{label:'Изображение',icon:ImageIcon},video:{label:'Видео',icon:Video},audio:{label:'Аудио',icon:AudioLines},
-  button:{label:'Кнопка',icon:MousePointer2}
+  button:{label:'Кнопка',icon:MousePointer2},
+  footer:{label:'Сноска',icon:Type},pullquote:{label:'Выделенная цитата',icon:Quote},expandable_quote:{label:'Сворачиваемая цитата',icon:Quote},
+  details:{label:'Раскрывающийся блок',icon:ChevronDown},table:{label:'Таблица',icon:Layers3},math:{label:'Формула LaTeX',icon:Code2},
+  anchor:{label:'Якорь',icon:Link2},map:{label:'Карта',icon:ExternalLink},collage:{label:'Коллаж',icon:ImageIcon},
+  slideshow:{label:'Слайд-шоу',icon:ImageIcon},document:{label:'Документ',icon:FileText},animation:{label:'Анимация',icon:Video},voice_note:{label:'Голосовое',icon:AudioLines}
 };
 async function api(path:string, method='GET', body?:unknown):Promise<any>{
   const form=body instanceof FormData;
@@ -37,26 +79,42 @@ async function api(path:string, method='GET', body?:unknown):Promise<any>{
 }
 function cleanHtml(html:string):string {
   const doc=new DOMParser().parseFromString(html,'text/html');
-  const allowed=new Set(['B','STRONG','I','EM','U','S','STRIKE','DEL','CODE','BR','A','DIV','P']);
+  const allowed=new Set(['B','STRONG','I','EM','U','S','STRIKE','DEL','CODE','BR','A','DIV','P','SPAN','MARK','SUB','SUP']);
   const visit=(node:Element)=>{
     for(const child of [...node.children]){
       visit(child);
       if(!allowed.has(child.tagName)){child.replaceWith(...child.childNodes);continue;}
       const href=child.getAttribute('href');
+      const emoji=child.getAttribute('data-emoji-id'),spoiler=child.hasAttribute('data-spoiler');
+      const kind=child.getAttribute('data-rich-type'),value=child.getAttribute('data-rich-value')||'',format=child.getAttribute('data-rich-format')||'';
       for(const attr of [...child.attributes]) child.removeAttribute(attr.name);
       if(child.tagName==='A' && href && /^https?:\/\//i.test(href)) child.setAttribute('href',href);
+      if(child.tagName==='SPAN'&&emoji&&/^\d{1,20}$/.test(emoji)){child.textContent=(child.textContent||'🙂').slice(0,32);child.setAttribute('data-emoji-id',emoji);child.setAttribute('contenteditable','false');}
+      else if(child.tagName==='SPAN'&&kind&&['date_time','mathematical_expression','anchor_link','reference','reference_link','email_address','phone_number','bank_card_number','ton_address','mention','hashtag','cashtag','bot_command','text_mention','button_url'].includes(kind)&&value.length<=1000){
+        child.setAttribute('data-rich-type',kind);child.setAttribute('data-rich-value',value);if(format)child.setAttribute('data-rich-format',format);
+      }
+      else if(child.tagName==='SPAN'&&spoiler)child.setAttribute('data-spoiler','');
+      else if(child.tagName==='SPAN')child.replaceWith(...child.childNodes);
     }
   };
   visit(doc.body); return doc.body.innerHTML;
 }
 function RichText({block,onChange,onFocus,activeRef}:{block:Block;onChange:(html:string)=>void;onFocus:()=>void;activeRef:React.MutableRefObject<HTMLDivElement|null>}){
   const ref=useRef<HTMLDivElement>(null);
-  useEffect(()=>{if(ref.current) ref.current.innerHTML=cleanHtml(block.html||'');},[block.id]);
+  const cleanup=useRef<()=>void>(()=>{});
+  const refresh=()=>{cleanup.current();if(ref.current)cleanup.current=decorateEmoji(ref.current);};
+  useEffect(()=>{
+    if(ref.current&&document.activeElement!==ref.current){
+      const html=cleanHtml(block.html||'');
+      if(cleanHtml(ref.current.innerHTML)!==html){ref.current.innerHTML=html;refresh();}
+    }
+  },[block.id,block.html]);
+  useEffect(()=>()=>cleanup.current(),[block.id]);
   return <div ref={ref} className={'editable '+(block.type==='heading'?'editable-heading':'')+(block.type==='code'?' editable-code':'')}
     contentEditable suppressContentEditableWarning role="textbox" aria-label={meta[block.type].label}
     onFocus={()=>{activeRef.current=ref.current;onFocus();}}
     onPaste={e=>{e.preventDefault();document.execCommand('insertText',false,e.clipboardData.getData('text/plain'));}}
-    onInput={()=>onChange(cleanHtml(ref.current?.innerHTML||''))}/>;
+    onInput={()=>{onChange(cleanHtml(ref.current?.innerHTML||''));refresh();}}/>;
 }
 function App(){
   const [state,setState]=useState<State|null>(null);
@@ -80,22 +138,75 @@ function App(){
   const latest=useRef<Project|null>(null);
   const revision=useRef(0);
   const savedRevision=useRef(0);
+  const synced=useRef(new Map<string,number>());
+  const dirty=useRef(new Map<string,number>());
+  const selection=useRef<Range|null>(null);
+  const [syncState,setSyncState]=useState('');
   const queue=useRef<Promise<void>>(Promise.resolve());
+  const loaded=useRef(new Set<string>());
+  const loadedAt=useRef(new Map<string,number>());
+  const pendingProjects=useRef(new Map<string,Promise<Project>>());
   const project=state?.projects.find(p=>p.id===selected);
+  const previewProject=useDeferredValue(project);
+  const previewProjects=useDeferredValue(state?.projects);
   const current=project?.[doc];
   const notify=(s:string)=>{setNotice(s);window.setTimeout(()=>setNotice(n=>n===s?'':n),4500);};
   useEffect(()=>{
-    telegramApp()?.ready?.();telegramApp()?.expand?.();
-    api('/state').then((s:State)=>{
+    const ready=()=>{telegramApp()?.ready?.();telegramApp()?.expand?.();};
+    ready();window.addEventListener('telegram-sdk-ready',ready);
+    const remembered=localStorage.getItem('rich-selected');
+    api('/state?compact=1'+(remembered?'&selected='+encodeURIComponent(remembered):'')).then((s:State)=>{
       setState(s);
-      const remembered=localStorage.getItem('rich-selected');
       const p=s.projects.find(x=>x.id===remembered)||s.projects.find(x=>x.name.includes('Studio Notes'))||s.projects[0];
-      if(p){setSelected(p.id);latest.current=p;}
+      if(p){loaded.current.add(p.id);loadedAt.current.set(p.id,Date.now());setSelected(p.id);latest.current=p;}
     }).catch(e=>{if(initData())setClaim(true);else notify(e.message);});
+    return ()=>window.removeEventListener('telegram-sdk-ready',ready);
+  },[]);
+  useEffect(()=>{
+    const remember=()=>{const s=window.getSelection();if(s?.rangeCount&&activeRef.current?.contains(s.anchorNode))selection.current=s.getRangeAt(0).cloneRange();};
+    document.addEventListener('selectionchange',remember);return ()=>document.removeEventListener('selectionchange',remember);
+  },[]);
+  async function loadProject(p:Project):Promise<Project>{
+    if(latest.current?.id===p.id)return latest.current;
+    if(loaded.current.has(p.id)&&Date.now()-(loadedAt.current.get(p.id)||0)<10000)return p;
+    let task=pendingProjects.current.get(p.id);
+    if(!task){
+      task=api('/projects/'+p.id).then((full:Project)=>{
+        loaded.current.add(full.id);
+        loadedAt.current.set(full.id,Date.now());
+        setState(s=>s?{...s,projects:s.projects.map(x=>x.id===full.id?full:x)}:s);
+        return full;
+      }).finally(()=>pendingProjects.current.delete(p.id));
+      pendingProjects.current.set(p.id,task);
+    }
+    return task;
+  }
+  useEffect(()=>{
+    let active=true,inFlight=false;
+    const refresh=async()=>{
+      const p=latest.current,rev=revision.current;
+      if(!p||inFlight||document.visibilityState!=='visible'||rev!==savedRevision.current||activeRef.current===document.activeElement)return;
+      inFlight=true;
+      try{
+        const v=await api('/version?id='+p.id);
+        if(v.updatedAt!==p.updatedAt){
+          const full:Project=await api('/projects/'+p.id);
+          if(active&&latest.current?.id===p.id&&revision.current===rev){
+            latest.current=full;loadedAt.current.set(p.id,Date.now());
+            setState(s=>s?{...s,projects:s.projects.map(x=>x.id===p.id?full:x)}:s);
+          }
+        }
+      }catch{/* retry on next visibility change or interval */}
+      finally{inFlight=false;}
+    };
+    const onVisible=()=>{void refresh();};
+    document.addEventListener('visibilitychange',onVisible);window.addEventListener('focus',onVisible);
+    const timer=window.setInterval(onVisible,20000);
+    return ()=>{active=false;window.clearInterval(timer);document.removeEventListener('visibilitychange',onVisible);window.removeEventListener('focus',onVisible);};
   },[]);
   async function claimTelegram(){
     setBusy(true);
-    try {await api('/miniapp/claim','POST',{password});setPassword('');setClaim(false);const s:State=await api('/state');setState(s);const p=s.projects[0];if(p){setSelected(p.id);latest.current=p;}}
+    try {await api('/miniapp/claim','POST',{password});setPassword('');setClaim(false);const s:State=await api('/state?compact=1');setState(s);const p=s.projects.find(x=>x.name.includes('Studio Notes'))||s.projects[0];if(p){loaded.current.add(p.id);setSelected(p.id);latest.current=p;}}
     catch(e){notify((e as Error).message);}finally{setBusy(false);}
   }
   function persist(){
@@ -116,15 +227,43 @@ function App(){
     const t=window.setTimeout(()=>{void persist().catch(()=>{});},650);
     return ()=>window.clearTimeout(t);
   },[state?.projects]);
+  const publication=state?.history.find(h=>h.projectId===selected);
+  async function syncPost(entry:Publication){
+    const rev=revision.current;
+    await persist();
+    if(latest.current?.id!==entry.projectId||revision.current!==rev)return;
+    setSyncState('Обновление в Telegram…');
+    const task=queue.current.catch(()=>{}).then(async()=>{
+      if(latest.current?.id!==entry.projectId||revision.current!==rev)return;
+      if(dirty.current.has(entry.projectId)&&synced.current.get(entry.id)===dirty.current.get(entry.projectId)){setSyncState('В Telegram обновлено');return;}
+      await api('/sync','POST',{publicationId:entry.id});
+      synced.current.set(entry.id,dirty.current.get(entry.projectId)??rev);
+      if(revision.current===rev){setSyncState('В Telegram обновлено');setState(s=>s?{...s,projects:s.projects.map(p=>p.id===entry.projectId?{...p,status:'published'}:p)}:s);}
+    });
+    queue.current=task;
+    try{await task;}catch(e){setSyncState('Ошибка обновления Telegram');notify((e as Error).message);throw e;}
+  }
+  useEffect(()=>{
+    if(!publication||!project||project.autoSync===false||!dirty.current.has(project.id)||synced.current.get(publication.id)===dirty.current.get(project.id))return;
+    const t=window.setTimeout(()=>{void syncPost(publication).catch(()=>{});},2200);
+    return ()=>window.clearTimeout(t);
+  },[selected,project,publication]);
   function update(p:Project){
     p={...p,status:'draft',updatedAt:new Date().toISOString()};
     latest.current=p; revision.current++; setSaveState('Сохранение…');
+    dirty.current.set(p.id,revision.current);
     setState(s=>s?{...s,projects:s.projects.map(x=>x.id===p.id?p:x).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))}:s);
   }
   async function selectProject(p:Project){
-    try {await persist();}catch{return;}
+    try {
+      await persist();
+      if(latest.current?.id!==p.id&&publication&&project?.autoSync!==false&&dirty.current.has(publication.projectId)&&synced.current.get(publication.id)!==dirty.current.get(publication.projectId))
+        await syncPost(publication);
+      p=await loadProject(p);
+    }catch(e){notify((e as Error).message);return;}
     if(latest.current?.id===p.id) p=latest.current;
     latest.current=p;setSelected(p.id);localStorage.setItem('rich-selected',p.id);
+    setSyncState('');
     setDoc('main');setPreviewDoc('main');setPage('editor');setMobileNav(false);setAddOpen(false);
   }
   function changeBlock(id:string,patch:Partial<Block>){
@@ -134,7 +273,9 @@ function App(){
   function addBlock(type:BlockType){
     const p=latest.current;if(!p||!p[doc]) return;
     const b:Block={id:uid(),type};
-    if(['heading','text','quote','list','code'].includes(type)) b.html=type==='list'?'Первый пункт':'';
+    if(textTypes.includes(type)) b.html=type==='list'?'Первый пункт':'';
+    if(type==='table')b.rows=[['Столбец 1','Столбец 2'],['','']];
+    if(galleryTypes.includes(type))b.sources=[''];
     if(type==='button') Object.assign(b,{label:'Новая кнопка',action:'url',url:''});
     update({...p,[doc]:{...p[doc]!,blocks:[...p[doc]!.blocks,b]}});setAddOpen(false);
   }
@@ -167,20 +308,52 @@ function App(){
     try {const r=await api('/media','POST',form);changeBlock(b.id,{src:r.src});notify('Файл загружен');}
     catch(e){notify((e as Error).message);}
   }
+  async function uploadGallery(b:Block,file?:File){
+    if(!file)return;
+    const form=new FormData();form.append('file',file);
+    try{
+      const r=await api('/media','POST',form);
+      const p=latest.current,block=p?.[doc]?.blocks.find(x=>x.id===b.id);
+      if(block)changeBlock(b.id,{sources:[...(block.sources||[]).filter(Boolean),r.src].slice(0,10)});
+    }catch(e){notify((e as Error).message);}
+  }
   function format(command:string){
-    if(!activeRef.current){notify('Выберите текстовый блок');return;}
+    if(!activeRef.current?.isConnected){notify('Выберите текстовый блок');return;}
     activeRef.current.focus();
+    if(selection.current&&activeRef.current.contains(selection.current.commonAncestorContainer)){
+      const s=window.getSelection();s?.removeAllRanges();s?.addRange(selection.current);
+    }
     if(command==='link'){
       const url=prompt('URL ссылки (https://…)');
       if(!url||!/^https?:\/\//i.test(url))return;
       document.execCommand('createLink',false,url);
+    }else if(command==='emoji'){
+      const input=prompt('ID премиум-эмодзи или ссылка tg://emoji?id=…');
+      const id=input?.trim().match(/^(?:tg:\/\/emoji\?id=)?(\d{1,20})$/)?.[1];
+      if(!id)return;
+      const node=document.createElement('span');node.dataset.emojiId=id;node.textContent=prompt('Обычный эмодзи для замены','🙂')||'🙂';
+      document.execCommand('insertHTML',false,node.outerHTML);
+    }else if(['date_time','mathematical_expression','anchor_link','reference','reference_link','email_address','phone_number','bank_card_number','ton_address','mention','hashtag','cashtag','bot_command','text_mention','button_url'].includes(command)){
+      const value=prompt(command==='date_time'?'Дата и время (например 2027-01-15 12:00)':command==='mathematical_expression'?'Формула LaTeX':command==='text_mention'?'Числовой ID пользователя':command==='button_url'?'URL кнопки (https://…)':'Значение или имя ссылки');
+      if(value===null)return;
+      const node=document.createElement('span');node.dataset.richType=command;
+      if(command==='date_time'){
+        const time=Date.parse(value);if(!Number.isFinite(time))return;node.dataset.richValue=String(Math.floor(time/1000));node.dataset.richFormat='wDt';
+      }else node.dataset.richValue=value.slice(0,1000);
+      node.textContent=command==='mathematical_expression'?value:window.getSelection()?.toString()||prompt('Текст',value)||value;
+      document.execCommand('insertHTML',false,node.outerHTML);
+    }else if(['spoiler','mark','sub','sup','code'].includes(command)){
+      const s=window.getSelection(),text=s?.toString()||prompt('Текст')||'';
+      if(!text)return;
+      const node=document.createElement(command==='spoiler'?'span':command);if(command==='spoiler')node.dataset.spoiler='';node.textContent=text;
+      document.execCommand('insertHTML',false,node.outerHTML);
     }else document.execCommand(command);
     activeRef.current.dispatchEvent(new Event('input',{bubbles:true}));
   }
   async function createProject(){
     if(!name.trim())return;
     setBusy(true);
-    try {await persist();const p=await api('/projects','POST',{name});setState(s=>s?{...s,projects:[p,...s.projects]}:s);setModal(null);setName('');await selectProject(p);}
+    try {await persist();const p=await api('/projects','POST',{name});loaded.current.add(p.id);setState(s=>s?{...s,projects:[p,...s.projects]}:s);setModal(null);setName('');await selectProject(p);}
     catch(e){notify((e as Error).message);}finally{setBusy(false);}
   }
   async function rename(){
@@ -205,6 +378,7 @@ function App(){
       localStorage.setItem('rich-channel',channel);
       setState(s=>s?{...s,history:[r,...s.history],projects:s.projects.map(p=>p.id===selected?{...p,status:'published'}:p)}:s);
       setResult('Опубликовано · message_id '+r.messageId);
+      synced.current.set(r.id,revision.current);setSyncState('В Telegram опубликовано');
     }catch(e){setResult('Ошибка: '+(e as Error).message);}finally{setBusy(false);}
   }
   const openNew=()=>{setName('');setModal('new');};
@@ -238,6 +412,11 @@ function App(){
           <section className="editor-column">
             <div className="project-heading"><div className="project-heading-icon"><FileText size={19}/></div><div className="project-heading-text"><span>ТЕКУЩИЙ ПРОЕКТ</span><strong>{project.name}</strong></div>
               <button className="icon-btn" title="Переименовать проект" onClick={()=>{setName(project.name);setModal('rename');}}><MoreHorizontal size={21}/></button></div>
+            {publication&&<div className="sync-controls">
+              <label className="check-label"><input type="checkbox" checked={project.autoSync!==false} onChange={e=>update({...project,autoSync:e.target.checked})}/> Автообновление последней публикации</label>
+              <button className="secondary small" onClick={()=>void syncPost(publication).catch(()=>{})}>Обновить в канале</button>
+              {syncState&&<small>{syncState}</small>}
+            </div>}
             <div className="doc-tabs">
               <button className={doc==='main'?'tab-active':''} onClick={()=>{setDoc('main');setPreviewDoc('main');}}><FileText size={16}/> Основной пост</button>
               <button className={doc==='ephemeral'?'tab-active':''} onClick={()=>{if(!project.ephemeral)createEphemeral();else{setDoc('ephemeral');setPreviewDoc('ephemeral');}}}><LockKeyhole size={16}/> Эфемерное</button>
@@ -245,27 +424,51 @@ function App(){
             <div className="editor-card">
               <div className="editor-card-head"><div><h2>{doc==='main'?'Содержимое поста':'Персональное сообщение'}</h2><p>{doc==='main'?'Редактируйте блоки и форматируйте текст':'Видно только пользователю, нажавшему кнопку'}</p></div>
                 {doc==='ephemeral'&&<button className="icon-btn" title="Удалить эфемерное сообщение" onClick={deleteEphemeral}><Trash2 size={17}/></button>}</div>
-              <div className="formatbar" onMouseDown={e=>e.preventDefault()}>
+              <div className="formatbar" onMouseDown={e=>{if((e.target as Element).closest('button'))e.preventDefault();}}>
                 {([[Bold,'bold','Жирный'],[Italic,'italic','Курсив'],[Underline,'underline','Подчёркнутый'],[Strikethrough,'strikeThrough','Зачёркнутый'],[Link2,'link','Ссылка']] as [React.ElementType,string,string][]).map(([Icon,cmd,label])=><button key={cmd} title={label} onClick={()=>format(cmd)}><Icon size={17}/></button>)}
-                <span className="toolbar-sep"/><span className="toolbar-hint">Форматирование</span>
+                <span className="toolbar-sep"/>
+                {([['spoiler','Спойлер'],['mark','Выделение'],['sub','Нижний индекс'],['sup','Верхний индекс'],['code','Моноширинный'],['emoji','Премиум-эмодзи']] as [string,string][]).map(([cmd,label])=><button key={cmd} title={label} onClick={()=>format(cmd)}>{({spoiler:'▧',mark:'▰',sub:'x₂',sup:'x²',code:'</>',emoji:'✨'} as Record<string,string>)[cmd]}</button>)}
+                <select aria-label="Дополнительное форматирование" value="" onChange={e=>format(e.target.value)}><option value="" disabled>Ещё</option>{Object.entries({date_time:'Дата и время',mathematical_expression:'Формула',anchor_link:'Ссылка на якорь',reference:'Сноска',reference_link:'Ссылка на сноску',email_address:'Email',phone_number:'Телефон',bank_card_number:'Номер карты',ton_address:'TON-адрес',mention:'Упоминание',text_mention:'Упоминание по ID',hashtag:'Хештег',cashtag:'Каскадный тег',bot_command:'Команда бота',button_url:'Кнопка в тексте'}).map(([v,l])=><option key={v} value={v}>{l}</option>)}</select>
               </div>
+              <small className="format-note">Для премиум-эмодзи перешлите сообщение с ним боту в личные сообщения и вставьте полученный ID через ✨.</small>
               <div className="blocks">{current.blocks.map((b,i)=>{
                 const Icon=meta[b.type].icon;
                 return <div className="block" key={b.id}>
                   <div className="block-head"><div className="block-label"><GripVertical size={15} className="grip"/><Icon size={15}/><span>{meta[b.type].label}</span></div>
                     <div className="block-actions"><button title="Выше" disabled={i===0} onClick={()=>moveBlock(b.id,-1)}><ArrowUp size={14}/></button><button title="Ниже" disabled={i===current.blocks.length-1} onClick={()=>moveBlock(b.id,1)}><ArrowDown size={14}/></button><button title="Удалить блок" onClick={()=>removeBlock(b.id)}><Trash2 size={14}/></button></div></div>
-                  {['heading','text','quote','list','code'].includes(b.type)&&<RichText block={b} onChange={html=>changeBlock(b.id,{html})} onFocus={()=>{}} activeRef={activeRef}/>}
-                  {b.type==='list'&&<small className="field-note">Каждый пункт с новой строки</small>}
+                  {textTypes.includes(b.type)&&<RichText block={b} onChange={html=>changeBlock(b.id,{html})} onFocus={()=>{}} activeRef={activeRef}/>}
+                  {b.type==='heading'&&<label className="field">Размер заголовка<select value={b.size||2} onChange={e=>changeBlock(b.id,{size:Number(e.target.value)})}>{[1,2,3,4,5,6].map(n=><option key={n}>{n}</option>)}</select></label>}
+                  {b.type==='list'&&<><small className="field-note">Каждый пункт с новой строки. Для отметок используйте [x] и [ ].</small>
+                    <label className="check-label"><input type="checkbox" checked={!!b.ordered} onChange={e=>changeBlock(b.id,{ordered:e.target.checked})}/> Нумерованный список</label>
+                    <label className="check-label"><input type="checkbox" checked={!!b.checklist} onChange={e=>changeBlock(b.id,{checklist:e.target.checked})}/> Список с отметками</label></>}
+                  {b.type==='code'&&<input placeholder="Язык программирования" value={b.language||''} onChange={e=>changeBlock(b.id,{language:e.target.value})}/>}
+                  {b.type==='details'&&<label className="check-label"><input type="checkbox" checked={!!b.open} onChange={e=>changeBlock(b.id,{open:e.target.checked})}/> Открыто по умолчанию</label>}
+                  {['details','pullquote','expandable_quote','math','anchor'].includes(b.type)&&<input placeholder={b.type==='math'?'Формула LaTeX':b.type==='anchor'?'Имя якоря':b.type==='details'?'Заголовок':'Автор цитаты'} value={b.title||''} onChange={e=>changeBlock(b.id,{title:e.target.value})}/>}
+                  {b.type==='table'&&<><textarea aria-label="Строки таблицы" value={(b.rows||[]).map(r=>r.join(' | ')).join('\n')} onChange={e=>changeBlock(b.id,{rows:e.target.value.split('\n').slice(0,20).map(r=>r.split('|').slice(0,12).map(c=>c.trim()))})}/><small className="field-note">Строки с новой строки, столбцы разделяйте |. Первая строка содержит заголовки.</small>
+                    <label className="check-label"><input type="checkbox" checked={!!b.striped} onChange={e=>changeBlock(b.id,{striped:e.target.checked})}/> Полосатая таблица</label>
+                    <label className="check-label"><input type="checkbox" checked={!!b.compact} onChange={e=>changeBlock(b.id,{compact:e.target.checked})}/> Компактная таблица</label></>}
+                  {b.type==='map'&&<div className="button-fields">{(['latitude','longitude','zoom'] as const).map((key,i)=><label className="field" key={key}>{['Широта','Долгота','Масштаб'][i]}<input type="number" step={key==='zoom'?'1':'any'} value={b[key]??(key==='zoom'?14:0)} onChange={e=>changeBlock(b.id,{[key]:Number(e.target.value)})}/></label>)}<input placeholder="Подпись" value={b.caption||''} onChange={e=>changeBlock(b.id,{caption:e.target.value})}/></div>}
+                  {galleryTypes.includes(b.type)&&<div className="button-fields">
+                    <textarea aria-label="Адреса изображений" value={(b.sources||[]).join('\n')} onChange={e=>changeBlock(b.id,{sources:e.target.value.split('\n').slice(0,10)})}/>
+                    <small className="field-note">Один URL на строку, до 10 изображений</small>
+                    <label className="secondary small"><Upload size={15}/> Добавить изображение<input type="file" accept="image/png,image/jpeg,image/webp" onChange={e=>void uploadGallery(b,e.target.files?.[0])}/></label>
+                    <input placeholder="Подпись" value={b.caption||''} onChange={e=>changeBlock(b.id,{caption:e.target.value})}/>
+                  </div>}
                   {b.type==='divider'&&<hr/>}
-                  {['image','video','audio'].includes(b.type)&&<div className="media-field">
-                    {b.src && <PrivateMedia src={b.src} kind={b.type as 'image'|'video'|'audio'} alt={b.caption||'Изображение'}/>}
-                    <div className="media-controls"><label className="secondary small"><Upload size={15}/> Загрузить<input type="file" accept={b.type==='image'?'image/png,image/jpeg,image/webp':b.type==='video'?'video/mp4,video/webm':'audio/*'} onChange={e=>void uploadFile(b,e.target.files?.[0])}/></label>
+                  {mediaTypes.includes(b.type)&&<div className="media-field">
+                    {b.src && <PrivateMedia src={b.src} kind={b.type==='document'?'document':b.type==='image'?'image':b.type==='video'||b.type==='animation'?'video':'audio'} alt={b.caption||'Медиа'}/>}
+                    <div className="media-controls"><label className="secondary small"><Upload size={15}/> Загрузить<input type="file" accept={b.type==='image'?'image/png,image/jpeg,image/webp':b.type==='animation'?'image/gif,video/mp4':b.type==='video'?'video/mp4,video/webm':b.type==='document'?'application/pdf':'audio/*'} onChange={e=>void uploadFile(b,e.target.files?.[0])}/></label>
                     <input placeholder="или URL файла" value={b.src?.startsWith('/media/')?'':b.src||''} onChange={e=>changeBlock(b.id,{src:e.target.value})}/></div>
                     <input placeholder="Подпись к медиа" value={b.caption||''} onChange={e=>changeBlock(b.id,{caption:e.target.value})}/>
+                    {['image','video','animation'].includes(b.type)&&<><label className="check-label"><input type="checkbox" checked={!!b.spoiler} onChange={e=>changeBlock(b.id,{spoiler:e.target.checked})}/> Скрыть под спойлером</label>
+                      <label className="check-label"><input type="checkbox" checked={!!b.captionAbove} onChange={e=>changeBlock(b.id,{captionAbove:e.target.checked})}/> Подпись сверху</label></>}
                   </div>}
                   {b.type==='button'&&<div className="button-fields">
                     <input value={b.label||''} placeholder="Название кнопки" onChange={e=>changeBlock(b.id,{label:e.target.value})}/>
-                    <select value={b.action||'url'} onChange={e=>changeBlock(b.id,{action:e.target.value as Block['action'],target:e.target.value==='ephemeral'?project.ephemeral?.id||'':'',url:'',replace:true})}><option value="url">URL-кнопка</option><option value="screen">Открыть другой экран</option><option value="ephemeral">Открыть эфемерное сообщение</option></select>
+                    <select value={b.action||'url'} onChange={e=>changeBlock(b.id,{action:e.target.value as Block['action'],target:e.target.value==='ephemeral'?project.ephemeral?.id||'':'',url:'',replace:true})}><option value="url">URL-кнопка</option><option value="screen">Открыть другой экран</option><option value="ephemeral">Открыть эфемерное сообщение</option><option value="copy">Копировать текст</option><option value="disabled">Неактивная кнопка</option></select>
+                    <select aria-label="Стиль кнопки" value={b.style||''} onChange={e=>changeBlock(b.id,{style:(e.target.value||undefined) as Block['style']})}><option value="">Обычный стиль</option><option value="primary">Основной</option><option value="success">Успех</option><option value="danger">Опасность</option>{['screen','ephemeral'].includes(b.action||'')&&<option value="link">Ссылка</option>}</select>
+                    <input placeholder="ID премиум-эмодзи (необязательно)" value={b.emojiId||''} onChange={e=>changeBlock(b.id,{emojiId:e.target.value.replace(/\D/g,'').slice(0,20)})}/>
+                    {b.action==='copy'&&<input placeholder="Текст для копирования" maxLength={256} value={b.copyText||''} onChange={e=>changeBlock(b.id,{copyText:e.target.value})}/>}
                     {b.action==='screen'&&<select value={b.target||''} onChange={e=>changeBlock(b.id,{target:e.target.value})}><option value="">Выбери экран</option>{state?.projects.filter(p=>p.id!==project.id).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select>}
                     {b.action==='url'?<input placeholder="https://…" value={b.url||''} onChange={e=>changeBlock(b.id,{url:e.target.value})}/>:b.action==='ephemeral'?<>
                       <select value={b.target||''} onChange={e=>changeBlock(b.id,{target:e.target.value})}><option value="">Выберите документ</option>{project.ephemeral&&<option value={project.ephemeral.id}>Эфемерное сообщение</option>}</select>
@@ -279,7 +482,7 @@ function App(){
                 {addOpen&&<div className="add-menu">{(Object.entries(meta) as [BlockType,typeof meta[BlockType]][]).map(([type,m])=><button key={type} onClick={()=>addBlock(type)}><m.icon size={16}/>{m.label}</button>)}</div>}</div>
             </div>
           </section>
-          <Preview project={project} projects={state?.projects||[]} doc={previewDoc} setDoc={setPreviewDoc}/>
+          {previewProject&&<Preview project={previewProject} projects={previewProjects||[]} doc={previewDoc} setDoc={setPreviewDoc} loadProject={loadProject}/>}
         </div>
       </main>}
       {page==='projects'&&<main className="workspace secondary-page"><div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> БИБЛИОТЕКА</div><h1>Проекты</h1><p>Все ваши посты в одном рабочем пространстве.</p></div><button className="primary" onClick={openNew}><Plus size={17}/> Новый проект</button></div>
@@ -315,7 +518,7 @@ function App(){
     {claim&&<div className="modal-backdrop"><div className="modal"><h2>Привязать Telegram</h2><p>Введите пароль студии для доступа из этого аккаунта Telegram.</p><input type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} placeholder="Пароль студии"/><button className="primary" disabled={busy||!password} onClick={()=>void claimTelegram()}>Привязать</button></div></div>}
   </div>;
 }
-function Preview({project,projects,doc,setDoc}:{project:Project;projects:Project[];doc:Doc;setDoc:(d:Doc)=>void}){
+function Preview({project,projects,doc,setDoc,loadProject}:{project:Project;projects:Project[];doc:Doc;setDoc:(d:Doc)=>void;loadProject:(p:Project)=>Promise<Project>}){
   const [screen,setScreen]=useState('');
   const [screenEphemeral,setScreenEphemeral]=useState(false);
   useEffect(()=>{setScreen('');setScreenEphemeral(false);},[project.id,doc]);
@@ -327,11 +530,14 @@ function Preview({project,projects,doc,setDoc}:{project:Project;projects:Project
     <div className="telegram-stage"><div className="chat-label"><span className="chat-avatar"><Send size={14}/></span><span>Telegram</span><span className="chat-dot"/></div>
       <div className="bubble">{post?.blocks.map(b=>{
         if(b.type==='image') return b.src?<div className="bubble-media" key={b.id}><PrivateMedia src={b.src} alt={b.caption||''}/>{b.caption&&<small>{b.caption}</small>}</div>:null;
-        if(b.type==='video'||b.type==='audio')return b.src?<PrivateMedia key={b.id} src={b.src} kind={b.type}/>:null;
-        if(b.type==='button')return <button key={b.id} className="bubble-button" onClick={()=>{if(b.action==='screen'&&b.target){setScreen(b.target);setScreenEphemeral(false);}else if(b.action==='ephemeral'&&shown?.ephemeral){if(screen)setScreenEphemeral(true);else setDoc('ephemeral');}else if(b.action==='url'&&b.url&&/^https?:\/\//i.test(b.url))window.open(b.url,'_blank','noopener,noreferrer');}}>{b.label||'Кнопка'} {b.action!=='url'?<ChevronRight size={14}/>:<ExternalLink size={13}/>}</button>;
+        if(mediaTypes.includes(b.type))return b.src?<PrivateMedia key={b.id} src={b.src} alt={b.caption} kind={b.type==='document'?'document':b.type==='video'||b.type==='animation'?'video':'audio'}/>:null;
+        if(galleryTypes.includes(b.type))return <div key={b.id} className="bubble-gallery">{b.sources?.filter(Boolean).map((src,i)=><PrivateMedia key={i} src={src}/>)}<small>{b.caption}</small></div>;
+        if(b.type==='table')return <table key={b.id}><tbody>{b.rows?.map((row,i)=><tr key={i}>{row.map((cell,j)=>i===0?<th key={j}>{cell}</th>:<td key={j}>{cell}</td>)}</tr>)}</tbody></table>;
+        if(b.type==='math'||b.type==='anchor'||b.type==='map')return <div key={b.id} className="bubble-special">{b.type==='map'?('📍 '+(b.latitude||0)+', '+(b.longitude||0)):b.title||'…'}</div>;
+        if(b.type==='details'||b.type==='expandable_quote')return <details key={b.id}><summary>{b.title||'Подробнее'}</summary><Formatted html={b.html||''}/></details>;
+        if(b.type==='button')return <button key={b.id} className="bubble-button" disabled={b.action==='disabled'} onClick={()=>{if(b.action==='screen'&&b.target){const p=projects.find(x=>x.id===b.target);if(p)void loadProject(p).then(()=>{setScreen(p.id);setScreenEphemeral(false);}).catch(()=>{});}else if(b.action==='ephemeral'&&shown?.ephemeral){if(screen)setScreenEphemeral(true);else setDoc('ephemeral');}else if(b.action==='copy')void navigator.clipboard?.writeText(b.copyText||'');else if(b.action==='url'&&b.url&&/^https?:\/\//i.test(b.url))window.open(b.url,'_blank','noopener,noreferrer');}}>{b.emojiId&&<EmojiIcon id={b.emojiId}/>} {b.label||'Кнопка'} {['screen','ephemeral'].includes(b.action||'')?<ChevronRight size={14}/>:<ExternalLink size={13}/>}</button>;
         if(b.type==='divider')return <hr key={b.id}/>;
-        const Tag=b.type==='heading'?'h3':b.type==='quote'?'blockquote':b.type==='code'?'pre':'div';
-        return <Tag key={b.id} className={'bubble-'+b.type} dangerouslySetInnerHTML={{__html:cleanHtml(b.html||'')}}/>;
+        return <Formatted key={b.id} className={'bubble-'+b.type} html={b.html||''}/>;
       })}<div className="bubble-time">12:45 <Check size={13}/><Check size={13}/></div></div>
     </div>
     <div className="preview-foot"><Smartphone size={15}/> Приближённый вид в Telegram</div>

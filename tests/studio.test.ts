@@ -40,6 +40,8 @@ test('Локальный редактор и приватная цепочка T
   try {
     const initial=await (await request('/state')).json() as any;
     assert.equal(initial.projects.length,2);
+    const compact=await (await request('/state?compact=1')).json() as any;
+    assert(compact.projects.some((p:any)=>p.main.blocks.length===0));
     const created=await (await request('/projects','POST',{name:'Тест'})).json() as any;
     assert.equal(created.name,'Тест');
     const form=new FormData();
@@ -63,6 +65,9 @@ test('Локальный редактор и приватная цепочка T
     assert.equal(reopened.main.blocks[1].src,uploaded.src);
     assert.equal((await request('/telegram/check','POST',{chatId:'@test_channel'})).status,200);
     const publication=await (await request('/publish','POST',{projectId:created.id,chatId:'@test_channel'})).json() as any;
+    const synced=await request('/sync','POST',{publicationId:publication.id});
+    assert.equal(synced.status,200);
+    assert(calls.some(c=>c.method==='editMessageText'));
     assert.equal(publication.messageId,12);
     const send=calls.find(c=>c.method==='sendRichMessage')!;
     assert(send.body instanceof FormData);

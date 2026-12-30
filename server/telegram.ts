@@ -3,6 +3,7 @@ import { resolve, extname } from 'node:path';
 import { db, dataDir, getProject, id, now } from './db.js';
 import { richText, safeUrl } from './validation.js';
 import type { Post, Project } from '../shared/model.js';
+import { textTypes, mediaTypes, galleryTypes, extraBlock, listItems } from '../shared/blocks.js';
 
 export class TelegramError extends Error {
   constructor(message:string, public code=502) { super(message); }
@@ -31,9 +32,23 @@ export async function telegram(method:string, payload:Record<string,any>={}, fil
     throw new TelegramError('Не удалось связаться с Telegram. Проверьте сеть и состояние бота.');
   }
 }
-export function compile(post:Post):{rich_message:{blocks:any[]},files:Map<string,string>} {
+export function compile(post:Post):{rich_message:{blocks:any[]},files:Map<string,string>,mediaRefs:string[]} {
   const blocks:any[]=[]; const files=new Map<string,string>();
-  const mediaCount=post.blocks.filter(b=>['image','video','audio'].includes(b.type)).length;
+  const mediaRefs:string[]=[];
+  const resolveMedia=(src:string,type:string)=>{
+    mediaRefs.push(src);
+    if(src.startsWith('/media/')){
+      const cached=db.prepare('SELECT fileId FROM TelegramMedia WHERE botId=? AND src=?').get((process.env.TELEGRAM_BOT_TOKEN||'').split(':')[0],src) as any;
+      if(cached)return cached.fileId as string;
+      const filename=src.slice(7);
+      const mime=filename==='cover.png'?'image/png':(db.prepare('SELECT mime FROM Media WHERE filename=?').get(filename) as any)?.mime;
+      const expected=type==='photo'?'image/':type==='video'||type==='animation'?'video/':type==='audio'||type==='voice_note'?'audio/':'';
+      if(!mime||(expected&&!mime.startsWith(expected)&&!(type==='animation'&&mime==='image/gif')))throw new Error('Тип файла не соответствует блоку');
+      const key='file'+files.size;files.set(key,filename==='cover.png'?resolve('assets',filename):resolve(dataDir,'uploads',filename));return 'attach://'+key;
+    }
+    if(!safeUrl(src))throw new Error('Некорректный URL медиа');return src;
+  };
+  const mediaCount=post.blocks.filter(b=>mediaTypes.includes(b.type)).length+post.blocks.reduce((n,b)=>n+(b.sources?.length||0),0);
   if(mediaCount>50) throw new Error('Telegram допускает до 50 медиа в сообщении');
   if(post.blocks.reduce((n,b)=>n+Array.from(plainText(b.html||'')).length+Array.from(b.label||'').length+Array.from(b.caption||'').length,0)>32768)
     throw new Error('Текст превышает лимит Telegram в 32768 символов');
@@ -43,8 +58,11 @@ export function compile(post:Post):{rich_message:{blocks:any[]},files:Map<string
     if(b.type==='button'){
       const label=b.label?.trim();
       if(!label) throw new Error('У кнопки нет названия');
-      let button:any={text:label};
+      let button:any={text:b.emojiId?[{type:'custom_emoji',custom_emoji_id:b.emojiId,alternative_text:'🙂'},label]:label};
+      if(b.style&&!(b.style==='link'&&!['screen','ephemeral'].includes(b.action||'')))button.style=b.style;
       if(b.action==='url' && safeUrl(b.url)) button.url=b.url;
+      else if(b.action==='copy'&&b.copyText)button.copy_text={text:b.copyText};
+      else if(b.action==='disabled')button.disabled={};
       else if(b.action==='ephemeral'||b.action==='screen'){
         const m=db.prepare('SELECT data,targetId FROM CallbackMappings WHERE buttonId=?').get(b.id) as any;
         if(!m || m.targetId!==b.target) throw new Error('Кнопка не связана с эфемерным сообщением');
@@ -53,35 +71,43 @@ export function compile(post:Post):{rich_message:{blocks:any[]},files:Map<string
       row.push(button); if(row.length===8) flush(); continue;
     }
     flush();
-    if(['heading','text','quote','list','code'].includes(b.type) && !plainText(b.html||'')) continue;
+    const extra=extraBlock(b);if(extra){blocks.push(extra);continue;}
+    if(textTypes.includes(b.type) && !plainText(b.html||'')) continue;
     const text=richText(b.html||'');
-    if(b.type==='heading') blocks.push({type:'heading',size:2,text});
+    if(b.type==='heading') blocks.push({type:'heading',size:b.size||2,text});
     if(b.type==='text') blocks.push({type:'paragraph',text});
     if(b.type==='quote') blocks.push({type:'blockquote',blocks:[{type:'paragraph',text}]});
-    if(b.type==='code') blocks.push({type:'pre',text:plainText(b.html||'')});
+    if(b.type==='code') blocks.push({type:'pre',text:plainText(b.html||''),...(b.language?{language:b.language}:{})});
     if(b.type==='list'){
       const lines=plainText(b.html||'').split('\n').filter(Boolean);
-      blocks.push({type:'list',items:lines.map(line=>({blocks:[{type:'paragraph',text:line}]}))});
+      blocks.push({type:'list',items:listItems(lines,b)});
     }
     if(b.type==='divider') blocks.push({type:'divider'});
-    if(b.type==='image'||b.type==='video'||b.type==='audio'){
-      if(!b.src) throw new Error('Укажите файл или URL для медиа');
-      let media=b.src;
-      if(media.startsWith('/media/')){
-        const filename=media.slice(7);
-        const mime=filename==='cover.png'?'image/png':(db.prepare('SELECT mime FROM Media WHERE filename=?').get(filename) as any)?.mime;
-        const expected=b.type==='image'?'image/':b.type+'/';
-        if(!mime?.startsWith(expected)) throw new Error('Тип файла не соответствует блоку');
-        const path=filename==='cover.png'?resolve('assets',filename):resolve(dataDir,'uploads',filename);
-        const key='file'+files.size; files.set(key,path); media='attach://'+key;
-      } else if(!safeUrl(media)) throw new Error('Некорректный URL медиа');
+    if(galleryTypes.includes(b.type)){
+      const gallery=(b.sources||[]).filter(Boolean).map(src=>({type:'photo',photo:{type:'photo',media:resolveMedia(src,'photo')}}));
+      if(gallery.length)blocks.push({type:b.type,blocks:gallery,...(b.caption?{caption:{text:b.caption}}:{})});
+    }
+    if(mediaTypes.includes(b.type)){
       const type=b.type==='image'?'photo':b.type;
-      blocks.push({type,[type]:{type,media},...(b.caption?{caption:{text:b.caption}}:{})});
+      const media=resolveMedia(b.src||'',type);
+      blocks.push({type,[type]:{type,media,...(['photo','video','animation'].includes(type)&&b.spoiler?{has_spoiler:true}:{}),...(['photo','video','animation'].includes(type)&&b.captionAbove?{show_caption_above_media:true}:{})},...(b.caption?{caption:{text:b.caption}}:{})});
     }
   }
   flush();
   if(!blocks.length) throw new Error('Сообщение пустое');
-  return {rich_message:{blocks},files};
+  return {rich_message:{blocks},files,mediaRefs};
+}
+function rememberMedia(refs:string[],message:any){
+  if(!message?.rich_message?.blocks)return;
+  const ids:string[]=[];
+  const walk=(blocks:any[])=>{for(const b of blocks||[]){
+    if(['photo','video','audio','document','animation','voice_note'].includes(b.type)){
+      const v=b[b.type];ids.push((Array.isArray(v)?v[v.length-1]:v)?.file_id||'');
+    }else if(Array.isArray(b.blocks))walk(b.blocks);
+  }};
+  walk(message.rich_message.blocks);if(ids.length!==refs.length)return;
+  const bot=(process.env.TELEGRAM_BOT_TOKEN||'').split(':')[0];
+  try{refs.forEach((src,i)=>{if(src.startsWith('/media/')&&ids[i])db.prepare('INSERT OR REPLACE INTO TelegramMedia VALUES(?,?,?)').run(bot,src,ids[i]);});}catch{/* optional cache */}
 }
 import { parseDocument } from 'htmlparser2';
 function plainText(html:string):string {
@@ -105,10 +131,21 @@ export async function publish(project:Project, chatId:string) {
   // Validate linked documents before publishing a button that could not be served.
   if(project.ephemeral) compile(project.ephemeral);
   const result=await telegram('sendRichMessage',{chat_id:channel.chatId,rich_message:c.rich_message},c.files);
+  rememberMedia(c.mediaRefs,result);
   const entry={id:id(),projectId:project.id,chatId:String(result.chat.id),messageId:result.message_id,createdAt:now()};
   db.prepare('INSERT INTO PublicationHistory VALUES(?,?,?,?,?)').run(entry.id,entry.projectId,entry.chatId,entry.messageId,entry.createdAt);
   db.prepare("UPDATE Projects SET status='published' WHERE id=?").run(project.id);
   return entry;
+}
+export async function syncPublication(publicationId:string){
+  const entry=db.prepare('SELECT * FROM PublicationHistory WHERE id=?').get(publicationId) as any;
+  if(!entry)throw new Error('Публикация не найдена');
+  const p=getProject(entry.projectId);if(!p)throw new Error('Проект не найден');
+  const c=compile(p.main);
+  try{const result=await telegram('editMessageText',{chat_id:entry.chatId,message_id:entry.messageId,rich_message:c.rich_message},c.files);rememberMedia(c.mediaRefs,result);}
+  catch(e){if(!(e instanceof Error)||!e.message.includes('message is not modified'))throw e;}
+  db.prepare("UPDATE Projects SET status='published' WHERE id=?").run(p.id);
+  return {ok:true};
 }
 export async function handleCallback(q:any, api:typeof telegram=telegram) {
   const data=q?.data;
@@ -142,6 +179,7 @@ export async function handleCallback(q:any, api:typeof telegram=telegram) {
     rich_message:c.rich_message,
     ephemeral_message_parameters:{callback_query_id:q.id,...(!fromEphemeral?{replace_callback_query_message:button.action==='screen'||!!button.replace}:{})}
   },c.files);
+  rememberMedia(c.mediaRefs,result);
   if(result?.ephemeral_message_id) db.prepare('INSERT OR REPLACE INTO ViewOrigins VALUES(?,?,?,?,?)').run(chatId,result.ephemeral_message_id,q.from.id,target.id,document);
 }
 export async function processUpdate(update:any) {
@@ -150,6 +188,11 @@ export async function processUpdate(update:any) {
   if(!claim.changes) return;
   try {
     if(update.callback_query) await handleCallback(update.callback_query);
+    const m=update.message;
+    if(m?.chat?.type==='private'){
+      const ids=[...new Set<string>((m.entities||m.caption_entities||[]).filter((x:any)=>x.type==='custom_emoji').map((x:any)=>String(x.custom_emoji_id)).filter((x:string)=>/^\d{1,20}$/.test(x)))];
+      if(ids.length)await telegram('sendMessage',{chat_id:m.chat.id,text:'ID премиум-эмодзи:\n'+ids.join('\n')});
+    }
     db.prepare("UPDATE Updates SET state='done',updatedAt=? WHERE id=?").run(now(),update.update_id);
   } catch(e) {
     // Do not retry an ambiguous send, which could duplicate a personal message.
@@ -161,7 +204,7 @@ export async function poll() {
   let offset=Number((db.prepare("SELECT value FROM Settings WHERE key='offset'").get() as any)?.value||0);
   while(configured()){
     try {
-      const updates=await telegram('getUpdates',{offset,timeout:25,allowed_updates:['callback_query']});
+      const updates=await telegram('getUpdates',{offset,timeout:25,allowed_updates:['callback_query','message']});
       for(const u of updates){
         await processUpdate(u);
         offset=u.update_id+1;

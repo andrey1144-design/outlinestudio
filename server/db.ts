@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS EphemeralOrigins(chatId TEXT NOT NULL, ephemeralId IN
 CREATE TABLE IF NOT EXISTS ViewOrigins(chatId TEXT NOT NULL, ephemeralId INTEGER NOT NULL, userId INTEGER NOT NULL, projectId TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(chatId,ephemeralId,userId));
 CREATE TABLE IF NOT EXISTS Updates(id INTEGER PRIMARY KEY, state TEXT NOT NULL, updatedAt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS Settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS TelegramMedia(botId TEXT NOT NULL, src TEXT NOT NULL, fileId TEXT NOT NULL, PRIMARY KEY(botId,src));
 `);
 export const now = () => new Date().toISOString();
 export const id = () => randomUUID();
@@ -30,7 +31,8 @@ export function getProject(key: string): Project | undefined {
     const r = db.prepare(`SELECT id,blocks FROM ${table} WHERE projectId=?`).get(key) as any;
     return r ? { id:r.id, blocks:JSON.parse(r.blocks) } : null;
   };
-  return { ...p, main:read('MainPosts')!, ephemeral:read('EphemeralPosts') } as Project;
+  const sync=db.prepare('SELECT value FROM Settings WHERE key=?').get('autoSync:'+key) as any;
+  return { ...p, autoSync:sync?.value!=='false',main:read('MainPosts')!, ephemeral:read('EphemeralPosts') } as Project;
 }
 export function listProjects(): Project[] {
   return (db.prepare('SELECT id FROM Projects ORDER BY updatedAt DESC').all() as any[]).map(r=>getProject(r.id)!);
@@ -40,6 +42,7 @@ export function saveProject(p: Project, creating = false): Project {
   try {
     if (creating) db.prepare('INSERT INTO Projects VALUES(?,?,?,?,?)').run(p.id,p.name,p.createdAt,p.updatedAt,p.status);
     else db.prepare('UPDATE Projects SET name=?,updatedAt=?,status=? WHERE id=?').run(p.name,p.updatedAt,p.status,p.id);
+    db.prepare('INSERT OR REPLACE INTO Settings VALUES(?,?)').run('autoSync:'+p.id,String(p.autoSync!==false));
     const write = (table: string, post: Post | null) => {
       db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(p.id);
       if (post) db.prepare(`INSERT INTO ${table} VALUES(?,?,?)`).run(post.id,p.id,JSON.stringify(post.blocks));

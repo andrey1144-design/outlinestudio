@@ -6,7 +6,7 @@ import { writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { db, dataDir, getProject, listProjects, newProject, saveProject, history, seed, id, now } from './db.js';
 import { validateContent } from './validation.js';
-import { checkChannel, configured, poll, processUpdate, publish, telegram, TelegramError } from './telegram.js';
+import { checkChannel, configured, poll, processUpdate, publish, syncPublication, telegram, TelegramError } from './telegram.js';
 
 const app=express();
 app.disable('x-powered-by');
@@ -39,7 +39,38 @@ const route=(fn:(req:express.Request,res:express.Response)=>unknown)=>async(req:
     res.status(status).json({error:e instanceof Error?e.message:'Ошибка запроса'});
   }
 };
-app.get('/api/state',route((_req,res)=>res.json({projects:listProjects(),history:history(),telegram:{configured:configured(),mode:process.env.TELEGRAM_MODE||'polling'}})));
+app.get('/api/state',route((req,res)=>{
+  const projects=listProjects();
+  if(req.query.compact==='1'){
+    const selected=projects.find(p=>p.id===req.query.selected)?.id||projects.find(p=>p.name.includes('Studio Notes'))?.id||projects[0]?.id;
+    for(const p of projects)if(p.id!==selected){p.main.blocks=[];if(p.ephemeral)p.ephemeral.blocks=[];}
+  }
+  res.json({projects,history:history(),telegram:{configured:configured(),mode:process.env.TELEGRAM_MODE||'polling'}});
+}));
+app.get('/api/version',route((req,res)=>{
+  const p=getProject(String(req.query.id||''));if(!p){res.status(404).json({error:'Проект не найден'});return;}
+  res.json({updatedAt:p.updatedAt});
+}));
+const emojiCache=new Map<string,Promise<{bytes:ArrayBuffer;mime:string}>>();
+app.get('/api/emoji/:id',route(async(req,res)=>{
+  const id=String(req.params.id);if(!/^\d{1,20}$/.test(id))throw new Error('Некорректный ID');
+  let pending=emojiCache.get(id);
+  if(!pending){
+    pending=(async()=>{
+      const sticker=(await telegram('getCustomEmojiStickers',{custom_emoji_ids:[id]}))[0];
+      if(!sticker)throw new Error('Эмодзи не найдено');
+      const file=await telegram('getFile',{file_id:sticker.thumbnail?.file_id||(!sticker.is_animated&&!sticker.is_video?sticker.file_id:'')});
+      const r=await fetch('https://api.telegram.org/file/bot'+process.env.TELEGRAM_BOT_TOKEN+'/'+file.file_path,{signal:AbortSignal.timeout(9000)});
+      const mime=(r.headers.get('content-type')||'').split(';')[0];
+      if(!r.ok||!['image/webp','image/jpeg','image/png'].includes(mime))throw new Error('Изображение недоступно');
+      const bytes=await r.arrayBuffer();if(bytes.byteLength>1024*1024)throw new Error('Изображение слишком большое');
+      return {bytes,mime};
+    })();
+    if(emojiCache.size>=128)emojiCache.delete(emojiCache.keys().next().value!);
+    emojiCache.set(id,pending);pending.catch(()=>emojiCache.delete(id));
+  }
+  const {bytes,mime}=await pending;res.type(mime).set('Cache-Control','private, max-age=86400').send(Buffer.from(bytes));
+}));
 app.post('/api/projects',route((req,res)=>{
   const name=typeof req.body.name==='string'?req.body.name.trim().slice(0,120):'Новый проект';
   res.status(201).json(saveProject(newProject(name||'Новый проект'),true));
@@ -59,6 +90,11 @@ app.post('/api/telegram/check',route(async(req,res)=>{
   res.json(await checkChannel(String(req.body.chatId).trim()));
 }));
 const publishing=new Set<string>();
+app.post('/api/sync',route(async(req,res)=>{
+  const key='sync:'+String(req.body.publicationId||'');
+  if(publishing.has(key))throw new Error('Обновление уже выполняется');
+  publishing.add(key);try{res.json(await syncPublication(String(req.body.publicationId||'')));}finally{publishing.delete(key);}
+}));
 app.post('/api/publish',route(async(req,res)=>{
   const p=getProject(String(req.body.projectId));
   if(!p) throw new Error('Проект не найден');
@@ -69,6 +105,8 @@ app.post('/api/publish',route(async(req,res)=>{
 }));
 const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:20*1024*1024,files:1,fields:1}});
 function detect(buf:Buffer):{ext:string,mime:string}|null {
+  if(buf.toString('ascii',0,5)==='%PDF-')return {ext:'pdf',mime:'application/pdf'};
+  if(['GIF87a','GIF89a'].includes(buf.toString('ascii',0,6)))return {ext:'gif',mime:'image/gif'};
   if(buf.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) return {ext:'png',mime:'image/png'};
   if(buf[0]===255&&buf[1]===216&&buf[2]===255) return {ext:'jpg',mime:'image/jpeg'};
   if(buf.toString('ascii',0,4)==='RIFF'&&buf.toString('ascii',8,12)==='WEBP') return {ext:'webp',mime:'image/webp'};
@@ -92,7 +130,7 @@ app.get('/media/:filename',(req,res)=>{
   const name=String(req.params.filename);
   if(name==='cover.png') {res.sendFile(resolve('assets','cover.png'));return;}
   const media=db.prepare('SELECT mime FROM Media WHERE filename=?').get(name) as any;
-  if(!media || !/^[0-9a-f-]{36}\.(png|jpg|webp|mp4|mp3|m4a|ogg|webm)$/i.test(name)) {res.sendStatus(404);return;}
+  if(!media || !/^[0-9a-f-]{36}\.(png|jpg|webp|mp4|mp3|m4a|ogg|webm|pdf|gif)$/i.test(name)) {res.sendStatus(404);return;}
   res.type(media.mime).sendFile(resolve(dataDir,'uploads',name));
 });
 app.use('/api',(_req,res)=>res.status(404).json({error:'Маршрут не найден'}));
