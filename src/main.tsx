@@ -238,11 +238,11 @@ function App(){
                   </div>}
                   {b.type==='button'&&<div className="button-fields">
                     <input value={b.label||''} placeholder="Название кнопки" onChange={e=>changeBlock(b.id,{label:e.target.value})}/>
-                    <select value={b.action||'url'} onChange={e=>changeBlock(b.id,{action:e.target.value as 'url'|'ephemeral',target:project.ephemeral?.id||'',url:''})}><option value="url">URL-кнопка</option><option value="ephemeral">Открыть эфемерное сообщение</option></select>
+                    <select value={b.action||'url'} onChange={e=>changeBlock(b.id,{action:e.target.value as 'url'|'ephemeral',target:project.ephemeral?.id||'',url:'',replace:e.target.value==='ephemeral'})}><option value="url">URL-кнопка</option><option value="ephemeral">Открыть эфемерное сообщение</option></select>
                     {b.action==='url'?<input placeholder="https://…" value={b.url||''} onChange={e=>changeBlock(b.id,{url:e.target.value})}/>:<>
                       <select value={b.target||''} onChange={e=>changeBlock(b.id,{target:e.target.value})}><option value="">Выберите документ</option>{project.ephemeral&&<option value={project.ephemeral.id}>Эфемерное сообщение</option>}</select>
                       {!project.ephemeral&&<button className="secondary small" onClick={createEphemeral}>Создать сообщение</button>}
-                      {doc==='main'&&<label className="check-label"><input type="checkbox" checked={!!b.replace} onChange={e=>changeBlock(b.id,{replace:e.target.checked})}/> Заменить исходное сообщение для получателя</label>}
+                      {doc==='main'&&<label className="check-label"><input type="checkbox" checked={!!b.replace} onChange={e=>changeBlock(b.id,{replace:e.target.checked})}/> Заменить исходный пост для получателя</label>}
                     </>}
                   </div>}
                 </div>;

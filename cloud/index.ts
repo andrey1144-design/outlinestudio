@@ -1,0 +1,288 @@
+import { blockTypes, type Project, type Post, type Block } from '../shared/model.js';
+import { richText, plainText, safeUrl } from '../shared/rich.js';
+
+interface Statement {
+  bind(...args:unknown[]):Statement;
+  first<T=Record<string,unknown>>():Promise<T|null>;
+  all<T=Record<string,unknown>>():Promise<{results:T[]}>;
+  run():Promise<unknown>;
+}
+interface Database { prepare(sql:string):Statement; batch(stmts:Statement[]):Promise<unknown>; }
+interface Bucket {
+  put(key:string,value:ArrayBuffer,options?:unknown):Promise<unknown>;
+  get(key:string):Promise<{body:ReadableStream;arrayBuffer():Promise<ArrayBuffer>}|null>;
+}
+interface Env {
+  DB:Database; MEDIA:Bucket; ASSETS:{fetch(request:Request):Promise<Response>};
+  STUDIO_PASSWORD:string; TELEGRAM_BOT_TOKEN?:string; TELEGRAM_WEBHOOK_SECRET?:string;
+}
+const json=(value:unknown,status=200)=>Response.json(value,{status,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
+const uid=()=>crypto.randomUUID();
+const now=()=>new Date().toISOString();
+const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const sql=(e:Env,s:string,...args:unknown[])=>e.DB.prepare(s).bind(...args);
+function fail(message:string):never {throw new Error(message);}
+async function equal(a:string,b:string) {
+  const enc=new TextEncoder();
+  const [x,y]=await Promise.all([a,b].map(v=>crypto.subtle.digest('SHA-256',enc.encode(v))));
+  const p=new Uint8Array(x),q=new Uint8Array(y);
+  let diff=0;for(let i=0;i<p.length;i++)diff|=p[i]^q[i];return diff===0;
+}
+async function authorized(req:Request,e:Env){
+  if(!e.STUDIO_PASSWORD || e.STUDIO_PASSWORD.length<16)return false;
+  const auth=req.headers.get('Authorization')||'';
+  if(!auth.startsWith('Basic '))return false;
+  try {return await equal(atob(auth.slice(6)), 'studio:'+e.STUDIO_PASSWORD);}catch{return false;}
+}
+async function tg(e:Env,method:string,body:Record<string,unknown>|FormData):Promise<any>{
+  const token=e.TELEGRAM_BOT_TOKEN;
+  if(!token)fail('Токен Telegram не настроен');
+  let response:Response;
+  try {
+    response=await fetch('https://api.telegram.org/bot'+token+'/'+method,{
+      method:'POST',headers:body instanceof FormData?undefined:{'Content-Type':'application/json'},
+      body:body instanceof FormData?body:JSON.stringify(body),signal:AbortSignal.timeout(9000)
+    });
+  }catch{fail('Нет соединения с Telegram');}
+  const result=await response.json() as any;
+  if(!result.ok)fail(String(result.description||'Ошибка Telegram').replaceAll(token,'[скрыто]'));
+  return result.result;
+}
+async function project(e:Env,id:string):Promise<Project|null>{
+  const row=await sql(e,'SELECT body FROM projects WHERE id=?',id).first<{body:string}>();
+  return row?JSON.parse(row.body):null;
+}
+function validate(p:any,original:Project):Project {
+  if(typeof p.name!=='string'||!p.name.trim()||p.name.length>120)fail('Некорректное название');
+  const seen=new Set<string>();
+  const post=(v:any):Post=>{
+    if(!v||!uuid.test(v.id)||!Array.isArray(v.blocks)||v.blocks.length>100)fail('Некорректный документ');
+    const blocks:Block[]=v.blocks.map((b:any)=>{
+      if(!b||!uuid.test(b.id)||seen.has(b.id)||!blockTypes.includes(b.type))fail('Некорректный блок');
+      seen.add(b.id);
+      const clean:Block={id:b.id,type:b.type};
+      const str=(s:any,max:number)=>{if(s==null)return '';if(typeof s!=='string'||s.length>max)fail('Некорректное поле');return s;};
+      if(['heading','text','quote','list','code'].includes(b.type))clean.html=str(b.html,30000);
+      if(['image','video','audio'].includes(b.type)){
+        clean.src=str(b.src,2048);clean.caption=str(b.caption,500);
+        if(clean.src && clean.src!=='/media/cover.png' && !/^\/media\/[0-9a-f-]{36}\.(png|jpg|webp|mp4|mp3|m4a|ogg|webm)$/i.test(clean.src) && !safeUrl(clean.src))fail('Некорректный адрес медиа');
+      }
+      if(b.type==='button'){
+        clean.label=str(b.label,64);
+        if(!['url','ephemeral'].includes(b.action))fail('Некорректная кнопка');
+        clean.action=b.action;
+        if(b.action==='url'){clean.url=str(b.url,2048);if(clean.url&&!safeUrl(clean.url))fail('Некорректная ссылка');}
+        else {clean.target=str(b.target,36);if(clean.target&&clean.target!==p.ephemeral?.id)fail('Документ не найден');clean.replace=!!b.replace;}
+      }
+      return clean;
+    });
+    return {id:v.id,blocks};
+  };
+  const main=post(p.main);if(main.id!==original.main.id)fail('Некорректный основной документ');
+  const ephemeral=p.ephemeral?post(p.ephemeral):null;
+  if(ephemeral?.id===main.id)fail('Документы должны различаться');
+  return {...original,name:p.name.trim(),main,ephemeral,status:'draft',updatedAt:now()};
+}
+async function save(e:Env,p:Project,create=false){
+  const statements=[
+    sql(e,create?'INSERT OR IGNORE INTO projects(id,body,updated_at) VALUES(?,?,?)':'UPDATE projects SET body=?,updated_at=? WHERE id=?',
+      ...(create?[p.id,JSON.stringify(p),p.updatedAt]:[JSON.stringify(p),p.updatedAt,p.id])),
+    sql(e,'DELETE FROM callbacks WHERE project_id=?',p.id)
+  ];
+  for(const doc of [p.main,p.ephemeral]) if(doc)for(const b of doc.blocks)
+    if(b.type==='button'&&b.action==='ephemeral'&&p.ephemeral&&b.target===p.ephemeral.id)
+      statements.push(sql(e,'INSERT INTO callbacks(data,project_id,button_id,target_id) VALUES(?,?,?,?)','rp:'+b.id.replaceAll('-',''),p.id,b.id,b.target));
+  await e.DB.batch(statements);return p;
+}
+function fresh(name:string):Project {
+  const date=now();
+  return {id:uid(),name,createdAt:date,updatedAt:date,status:'draft',main:{id:uid(),blocks:[{id:uid(),type:'heading',html:'Новый пост'},{id:uid(),type:'text',html:'Начните писать здесь…'}]},ephemeral:null};
+}
+async function seed(e:Env){
+  const exists=await sql(e,'SELECT id FROM projects LIMIT 1').first();
+  if(exists)return;
+  // Fixed identifiers make concurrent first requests idempotent.
+  const p=fresh('Studio Notes · Выпуск 01');
+  p.id='00000000-0000-4000-8000-000000000001';
+  p.ephemeral={id:uid(),blocks:[{id:uid(),type:'heading',html:'Детали выпуска'},{id:uid(),type:'text',html:'Спасибо за интерес! Это персональное сообщение.'}]};
+  const button=uid();
+  p.main.blocks=[{id:uid(),type:'heading',html:'Новый выпуск Studio Notes'},{id:uid(),type:'text',html:'Открываем новую главу. Идеи и обновления для вашей команды.'},{id:uid(),type:'image',src:'/media/cover.png',caption:'Обложка выпуска'},{id:button,type:'button',label:'Открыть детали',action:'ephemeral',target:p.ephemeral.id,replace:true}];
+  await e.DB.batch([
+    sql(e,'INSERT OR IGNORE INTO projects VALUES(?,?,?)',p.id,JSON.stringify(p),p.updatedAt),
+    sql(e,'INSERT OR IGNORE INTO callbacks VALUES(?,?,?,?)','rp:'+button.replaceAll('-',''),p.id,button,p.ephemeral.id)
+  ]);
+}
+async function compile(e:Env,post:Post,origin:string){
+  const blocks:any[]=[],files=new Map<string,Blob>();
+  let row:any[]=[];let count=0;let length=0;
+  const flush=()=>{if(row.length){blocks.push({type:'buttons',buttons:row,align:'left'});row=[];}};
+  for(const b of post.blocks){
+    length+=Array.from(plainText(b.html||'')).length+Array.from(b.label||'').length+Array.from(b.caption||'').length;
+    if(length>32768)fail('Превышен лимит текста Telegram');
+    if(b.type==='button'){
+      if(!b.label?.trim())fail('Укажите название кнопки');
+      const button:any={text:b.label.trim()};
+      if(b.action==='url'&&safeUrl(b.url))button.url=b.url;
+      else if(b.action==='ephemeral'){
+        const m=await sql(e,'SELECT data FROM callbacks WHERE project_id IN (SELECT id FROM projects) AND button_id=? AND target_id=?',b.id,b.target||'').first<{data:string}>();
+        if(!m)fail('Кнопка не связана с документом');button.callback_data=m.data;
+      }else fail('Некорректная ссылка кнопки');
+      row.push(button);if(row.length===8)flush();continue;
+    }
+    flush();
+    const text=richText(b.html||'');
+    if(['heading','text','quote','list','code'].includes(b.type)&&!plainText(b.html||''))continue;
+    if(b.type==='heading')blocks.push({type:'heading',size:2,text});
+    if(b.type==='text')blocks.push({type:'paragraph',text});
+    if(b.type==='quote')blocks.push({type:'blockquote',blocks:[{type:'paragraph',text}]});
+    if(b.type==='code')blocks.push({type:'pre',text:plainText(b.html||'')});
+    if(b.type==='list')blocks.push({type:'list',items:plainText(b.html||'').split('\n').filter(Boolean).map(t=>({blocks:[{type:'paragraph',text:t}]}))});
+    if(b.type==='divider')blocks.push({type:'divider'});
+    if(['image','video','audio'].includes(b.type)){
+      if(++count>50)fail('Слишком много медиа');
+      let media=b.src||'';
+      if(media.startsWith('/media/')){
+        const key=media.slice(7);let blob:Blob;
+        if(key==='cover.png'){
+          const r=await e.ASSETS.fetch(new Request(origin+'/cover.png'));if(!r.ok)fail('Обложка не найдена');blob=await r.blob();
+        }else{
+          const obj=await e.MEDIA.get(key);if(!obj)fail('Файл не найден');
+          const info=await sql(e,'SELECT mime FROM media WHERE key=?',key).first<{mime:string}>();
+          const prefix=b.type==='image'?'image/':b.type+'/';if(!info?.mime.startsWith(prefix))fail('Неверный тип файла');
+          blob=new Blob([await obj.arrayBuffer()],{type:info.mime});
+        }
+        const name='file'+files.size;files.set(name,blob);media='attach://'+name;
+      }else if(!safeUrl(media))fail('Некорректный URL медиа');
+      const type=b.type==='image'?'photo':b.type;
+      blocks.push({type,[type]:{type,media},...(b.caption?{caption:{text:b.caption}}:{})});
+    }
+  }
+  flush();if(!blocks.length)fail('Сообщение пустое');
+  return {rich_message:{blocks},files};
+}
+async function sendRich(e:Env,payload:Record<string,unknown>,files:Map<string,Blob>){
+  if(!files.size)return tg(e,'sendRichMessage',payload);
+  const form=new FormData();
+  for(const [k,v] of Object.entries(payload))form.set(k,typeof v==='string'?v:JSON.stringify(v));
+  const extensions:Record<string,string>={'image/png':'png','image/jpeg':'jpg','image/webp':'webp','video/mp4':'mp4','video/webm':'webm','audio/mpeg':'mp3','audio/mp4':'m4a','audio/ogg':'ogg'};
+  for(const [k,blob] of files)form.set(k,blob,k+'.'+(extensions[blob.type]||'bin'));
+  return tg(e,'sendRichMessage',form);
+}
+async function channel(e:Env,chatId:string){
+  if(!/^(?:@[a-zA-Z0-9_]{5,32}|-\d+)$/.test(chatId))fail('Укажите @username или ID канала');
+  const bot=await tg(e,'getMe',{}), chat=await tg(e,'getChat',{chat_id:chatId});
+  if(chat.type!=='channel')fail('Это не канал');
+  let member:any;
+  try {member=await tg(e,'getChatMember',{chat_id:chat.id,user_id:bot.id});}
+  catch {fail('Добавьте бота в администраторы канала с правом публикации');}
+  if(member.status!=='creator'&&!(member.status==='administrator'&&member.can_post_messages))fail('Добавьте бота в администраторы с правом публикации');
+  return {bot:bot.username,chatId:String(chat.id),title:chat.title,canPost:true};
+}
+async function callback(e:Env,q:any,origin:string){
+  const answer=async(text?:string)=>{try{await tg(e,'answerCallbackQuery',{callback_query_id:q.id,...(text?{text}:{})});}catch{/* expired */}};
+  if(!q?.id||!q?.from?.id||!q?.message||!/^rp:[0-9a-f]{32}$/i.test(q.data||'')){if(q?.id)await answer('Кнопка недоступна');return;}
+  const m=await sql(e,'SELECT * FROM callbacks WHERE data=?',q.data).first<any>();
+  if(!m){await answer('Кнопка устарела');return;}
+  const p=await project(e,m.project_id), chat=String(q.message.chat?.id||'');
+  const ephemeral=typeof q.message.ephemeral_message_id==='number';
+  const valid=ephemeral
+    ?await sql(e,'SELECT 1 FROM origins WHERE chat_id=? AND ephemeral_id=? AND user_id=? AND project_id=?',chat,q.message.ephemeral_message_id,q.from.id,m.project_id).first()
+    :await sql(e,'SELECT 1 FROM publications WHERE chat_id=? AND message_id=? AND project_id=?',chat,q.message.message_id||0,m.project_id).first();
+  const b=(ephemeral?p?.ephemeral:p?.main)?.blocks.find(b=>b.id===m.button_id&&b.type==='button'&&b.action==='ephemeral');
+  if(!valid||!b||!p?.ephemeral||p.ephemeral.id!==m.target_id||b.target!==m.target_id){await answer('Кнопка недоступна');return;}
+  await answer();
+  const c=await compile(e,p.ephemeral,origin);
+  const result=await sendRich(e,{rich_message:c.rich_message,ephemeral_message_parameters:{callback_query_id:q.id,...(!ephemeral?{replace_callback_query_message:!!b.replace}:{})}},c.files);
+  if(typeof result?.ephemeral_message_id==='number')
+    await sql(e,'INSERT OR REPLACE INTO origins VALUES(?,?,?,?)',chat,result.ephemeral_message_id,q.from.id,p.id).run();
+}
+function fileKind(bytes:Uint8Array):{ext:string;mime:string}|null {
+  const s=(a:number,b:number)=>String.fromCharCode(...bytes.slice(a,b));
+  if(bytes[0]===137&&s(1,4)==='PNG'&&bytes[4]===13&&bytes[5]===10)return {ext:'png',mime:'image/png'};
+  if(bytes[0]===255&&bytes[1]===216&&bytes[2]===255)return {ext:'jpg',mime:'image/jpeg'};
+  if(s(0,4)==='RIFF'&&s(8,12)==='WEBP')return {ext:'webp',mime:'image/webp'};
+  if(s(0,4)==='OggS')return {ext:'ogg',mime:'audio/ogg'};
+  if(s(0,3)==='ID3'||(bytes[0]===255&&(bytes[1]&224)===224))return {ext:'mp3',mime:'audio/mpeg'};
+  if(s(4,8)==='ftyp')return /M4A|M4B/.test(s(8,12))?{ext:'m4a',mime:'audio/mp4'}:{ext:'mp4',mime:'video/mp4'};
+  if(bytes[0]===0x1a&&bytes[1]===0x45&&bytes[2]===0xdf&&bytes[3]===0xa3)return {ext:'webm',mime:'video/webm'};
+  return null;
+}
+export default {
+  async fetch(req:Request,e:Env):Promise<Response>{
+    const url=new URL(req.url),path=url.pathname,origin=url.origin;
+    try {
+      if(path==='/telegram/webhook'&&req.method==='POST'){
+        const secret=req.headers.get('X-Telegram-Bot-Api-Secret-Token')||'';
+        if(!e.TELEGRAM_WEBHOOK_SECRET||!await equal(secret,e.TELEGRAM_WEBHOOK_SECRET))return json({error:'Forbidden'},403);
+        if(Number(req.headers.get('Content-Length')||0)>2*1024*1024)return json({error:'Update too large'},413);
+        const update=await req.json() as any;
+        if(!Number.isSafeInteger(update.update_id))return json({error:'Invalid update'},400);
+        const claim=await sql(e,"INSERT OR IGNORE INTO updates VALUES(?,'processing') RETURNING id",update.update_id).first();
+        if(!claim)return json({ok:true});
+        try {if(update.callback_query)await callback(e,update.callback_query,origin);
+          await sql(e,"UPDATE updates SET state='done' WHERE id=?",update.update_id).run();
+        }catch{await sql(e,"UPDATE updates SET state='failed' WHERE id=?",update.update_id).run();}
+        return json({ok:true});
+      }
+      if(!e.STUDIO_PASSWORD||e.STUDIO_PASSWORD.length<16)return json({error:'Настройте STUDIO_PASSWORD на сервере'},503);
+      if(!await authorized(req,e))return new Response('Вход в Rich Post Studio',{status:401,headers:{'WWW-Authenticate':'Basic realm="Rich Post Studio", charset="UTF-8"','Cache-Control':'no-store'}});
+      if(path.startsWith('/api/')){
+        if(path!=='/api/media' && Number(req.headers.get('Content-Length')||0)>2*1024*1024)return json({error:'Запрос слишком большой'},413);
+        if(!['GET','HEAD'].includes(req.method) && (req.headers.get('X-Studio-Request')!=='1'||req.headers.get('Origin')!==origin))
+          return json({error:'Недопустимый запрос'},403);
+        if(path==='/api/state'&&req.method==='GET'){
+          await seed(e);
+          const rows=await sql(e,'SELECT body FROM projects ORDER BY updated_at DESC').all<{body:string}>();
+          const h=await sql(e,'SELECT * FROM publications ORDER BY created_at DESC').all<any>();
+          return json({projects:rows.results.map(r=>JSON.parse(r.body)),history:h.results.map(r=>({id:r.id,projectId:r.project_id,chatId:r.chat_id,messageId:r.message_id,createdAt:r.created_at})),telegram:{configured:!!e.TELEGRAM_BOT_TOKEN,mode:'webhook'}});
+        }
+        if(path==='/api/projects'&&req.method==='POST'){
+          const body=await req.json() as any;return json(await save(e,fresh(String(body.name||'Новый проект').trim().slice(0,120)),true),201);
+        }
+        const match=path.match(/^\/api\/projects\/([0-9a-f-]+)$/);
+        if(match){
+          const p=await project(e,match[1]);if(!p)return json({error:'Проект не найден'},404);
+          if(req.method==='GET')return json(p);
+          if(req.method==='PUT')return json(await save(e,validate(await req.json(),p)));
+        }
+        if(path==='/api/media'&&req.method==='POST'){
+          if(Number(req.headers.get('Content-Length')||0)>21*1024*1024)fail('Файл слишком большой');
+          const form=await req.formData(),file=form.get('file');
+          if(!(file instanceof File)||file.size>20*1024*1024)fail('Файл превышает 20 МБ');
+          const bytes=await file.arrayBuffer(),kind=fileKind(new Uint8Array(bytes));
+          if(!kind)fail('Неподдерживаемый тип файла');
+          if(kind.mime.startsWith('image/')&&file.size>10*1024*1024)fail('Изображение превышает 10 МБ');
+          const key=uid()+'.'+kind.ext;
+          await e.MEDIA.put(key,bytes,{httpMetadata:{contentType:kind.mime}});
+          await sql(e,'INSERT INTO media VALUES(?,?,?)',key,kind.mime,file.size).run();
+          return json({src:'/media/'+key,mime:kind.mime},201);
+        }
+        if(path==='/api/telegram/check'&&req.method==='POST'){
+          const b=await req.json() as any;return json(b.chatId?await channel(e,String(b.chatId).trim()):{bot:(await tg(e,'getMe',{})).username});
+        }
+        if(path==='/api/publish'&&req.method==='POST'){
+          const b=await req.json() as any,p=await project(e,String(b.projectId));
+          if(!p)fail('Проект не найден');
+          const ch=await channel(e,String(b.chatId||'').trim()),c=await compile(e,p.main,origin);
+          if(p.ephemeral)await compile(e,p.ephemeral,origin);
+          const result=await sendRich(e,{chat_id:ch.chatId,rich_message:c.rich_message},c.files);
+          const entry={id:uid(),projectId:p.id,chatId:String(result.chat.id),messageId:result.message_id,createdAt:now()};
+          p.status='published';
+          await e.DB.batch([
+            sql(e,'INSERT INTO publications VALUES(?,?,?,?,?)',entry.id,p.id,entry.chatId,entry.messageId,entry.createdAt),
+            sql(e,'UPDATE projects SET body=? WHERE id=?',JSON.stringify(p),p.id)
+          ]);return json(entry);
+        }
+        return json({error:'Маршрут не найден'},404);
+      }
+      if(path.startsWith('/media/')){
+        const key=path.slice(7);
+        if(key==='cover.png')return e.ASSETS.fetch(new Request(origin+'/cover.png'));
+        if(!/^[0-9a-f-]{36}\.(png|jpg|webp|mp4|mp3|m4a|ogg|webm)$/i.test(key))return new Response(null,{status:404});
+        const info=await sql(e,'SELECT mime FROM media WHERE key=?',key).first<{mime:string}>(),obj=info?await e.MEDIA.get(key):null;
+        return obj?new Response(obj.body,{headers:{'Content-Type':info!.mime,'Cache-Control':'private, max-age=300','X-Content-Type-Options':'nosniff'}}):new Response(null,{status:404});
+      }
+      return e.ASSETS.fetch(req);
+    }catch(error){return json({error:error instanceof Error?error.message:'Ошибка сервера'},400);}
+  }
+};

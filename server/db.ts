@@ -80,7 +80,7 @@ export function seed() {
     {id:id(),type:'text',html:'Открываем новую главу. В этом выпуске — <b>идеи, обновления и вдохновение</b> для вашей команды.'},
     {id:id(),type:'image',src:'/media/cover.png',caption:'Обложка выпуска'},
     {id:id(),type:'text',html:'Нажмите кнопку ниже, чтобы открыть персональные детали выпуска.'},
-    {id:id(),type:'button',label:'Открыть детали',action:'ephemeral',target:ep,replace:false}
+    {id:id(),type:'button',label:'Открыть детали',action:'ephemeral',target:ep,replace:true}
   ];
   saveProject(p,true);
   const second=newProject('Анонс сообщества');

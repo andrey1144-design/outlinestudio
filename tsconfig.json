@@ -4,5 +4,5 @@
     "jsx": "react-jsx", "strict": true, "esModuleInterop": true,
     "skipLibCheck": true, "noEmit": true, "types": ["node", "vite/client"]
   },
-  "include": ["src", "server", "scripts", "tests", "vite.config.ts"]
+  "include": ["src", "server", "cloud", "scripts", "tests", "vite.config.ts"]
 }

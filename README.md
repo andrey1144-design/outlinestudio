@@ -1,5 +1,7 @@
 # Rich Post Studio
 
+Для размещения на GitHub и запуска в Cloudflare см. [CLOUD-DEPLOY-RU.md](CLOUD-DEPLOY-RU.md).
+
 Локальная студия для подготовки и публикации Telegram Rich Messages. React и TypeScript работают в браузере, Express и SQLite — на сервере. Публичный пост может открывать персональное сообщение через callback-кнопку.
 
 ## Запуск на Windows
