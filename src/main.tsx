@@ -171,6 +171,11 @@ function App(){
       setResult(withChannel?'Доступ к каналу «'+r.title+'» подтверждён':'Бот @'+r.bot+' подключён');}
     catch(e){setResult('Ошибка: '+(e as Error).message);}finally{setBusy(false);}
   }
+  async function setupWebhook(){
+    setBusy(true);setResult('');
+    try {await api('/telegram/webhook','POST',{});setResult('Webhook Telegram установлен');}
+    catch(e){setResult('Ошибка: '+(e as Error).message);}finally{setBusy(false);}
+  }
   async function publishPost(){
     if(!selected||!channel.trim())return;
     setBusy(true);setResult('');
@@ -263,6 +268,7 @@ function App(){
         <div className="settings-card"><div className="project-heading-icon"><Bot size={20}/></div><h2>Telegram-бот</h2><p>Токен хранится на сервере в переменной TELEGRAM_BOT_TOKEN файла .env. После изменения перезапустите сервер.</p>
         <div className="setting-status"><ShieldCheck size={17}/> {state?.telegram.configured?'Токен настроен на сервере':'Токен не настроен'}</div>
         <button className="secondary" disabled={busy} onClick={()=>void checkConnection(false)}>Проверить подключение</button>
+        {state?.telegram.mode==='webhook'&&<button className="secondary" disabled={busy||!state.telegram.configured} onClick={()=>void setupWebhook()}>Установить webhook</button>}
         <label className="field">Канал<input value={channel} onChange={e=>setChannel(e.target.value)} placeholder="@username или -100…"/></label>
         <button className="secondary" disabled={busy||!channel.trim()} onClick={()=>{localStorage.setItem('rich-channel',channel);void checkConnection(true);}}>Проверить права канала</button>
         {result&&<div className="result">{result}</div>}</div></main>}

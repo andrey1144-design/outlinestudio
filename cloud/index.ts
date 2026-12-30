@@ -275,6 +275,11 @@ export default {
         if(path==='/api/telegram/check'&&req.method==='POST'){
           const b=await req.json() as any;return json(b.chatId?await channel(e,String(b.chatId).trim()):{bot:(await tg(e,'getMe',{})).username});
         }
+        if(path==='/api/telegram/webhook'&&req.method==='POST'){
+          if(!e.TELEGRAM_WEBHOOK_SECRET)fail('Webhook secret не настроен');
+          await tg(e,'setWebhook',{url:origin+'/telegram/webhook',secret_token:e.TELEGRAM_WEBHOOK_SECRET,allowed_updates:['callback_query']});
+          return json({ok:true});
+        }
         if(path==='/api/publish'&&req.method==='POST'){
           const b=await req.json() as any,p=await project(e,String(b.projectId));
           if(!p)fail('Проект не найден');
