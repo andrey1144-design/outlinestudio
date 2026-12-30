@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS screen_shares (project_id TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE);

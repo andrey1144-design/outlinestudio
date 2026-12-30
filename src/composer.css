@@ -42,6 +42,17 @@ button:focus-visible,input:focus-visible,select:focus-visible,[contenteditable]:
 .emoji-grid button{font-size:24px;min-height:38px;display:grid;place-items:center;border-radius:8px;padding:2px}
 .emoji-grid button:hover{background:#e8f0f8}.emoji-grid small,.emoji-keyboard>small{font-size:11px;color:var(--muted)}
 .emoji-grid small{grid-column:1/-1}.premium-add input{flex:1;width:0;font-size:12px}.premium-add button{font-size:12px;padding:9px}
+.shared-viewer{max-width:680px;margin:0 auto;padding:12px 16px 40px;line-height:1.55;overflow-wrap:anywhere}
+.shared-viewer header{display:flex;align-items:center;gap:12px;margin-bottom:16px}
+.shared-viewer article{background:#fff;border:1px solid var(--line);border-radius:14px;padding:18px;display:flex;flex-direction:column;gap:12px}
+.shared-viewer img,.shared-viewer video,.shared-viewer audio{max-width:100%;height:auto}
+.shared-viewer figure{margin:0}.shared-viewer figure img{display:block;border-radius:9px}
+.shared-viewer figcaption,.shared-footer{font-size:13px;color:var(--muted)}
+.shared-heading{font-size:1.35em;font-weight:700}.shared-quote,.shared-pullquote{border-left:3px solid #82aff0;padding-left:12px}
+.shared-code{font-family:monospace;white-space:pre-wrap;background:#eef3f8;padding:8px;border-radius:7px}
+.shared-button{display:flex;align-items:center;justify-content:center;gap:6px;background:#e2edf9;color:#356aa9;text-decoration:none;padding:10px;border-radius:9px;font-weight:600}
+.shared-viewer table{border-collapse:collapse}.shared-viewer td,.shared-viewer th{border:1px solid var(--line);padding:5px}
+.share-revoke{font-size:11px;color:var(--muted);padding:7px 4px}
 @media(max-width:760px){
   .composer-shell .mobile-composer-header{display:block;position:sticky;top:0;z-index:8;background:var(--bg)}
   .mobile-app-title,.mobile-draft-bar{display:flex;align-items:center}
@@ -62,6 +73,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,[contenteditable]:
   .composer-shell>.topbar,.composer-shell .page-heading,.composer-shell .project-heading,.composer-shell .doc-tabs,
   .composer-shell .editor-card-head,.composer-shell .format-note,.composer-shell .add-wrap,.composer-shell .preview-column,
   .composer-shell .sync-controls,.composer-shell .formatbar{display:none}
+  .composer-shell .share-revoke{display:none}
   .composer-shell .workspace{padding:0 12px 112px;margin:0;max-width:none;min-height:calc(100dvh - 118px)}
   .composer-shell .editor-grid{display:block}
   .composer-shell .editor-card{background:transparent;border:0;border-radius:0;overflow:visible}

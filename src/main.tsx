@@ -9,7 +9,7 @@ import './composer.css';
 
 type Page='editor'|'projects'|'history'|'settings';
 type Doc='main'|'ephemeral';
-type State={projects:Project[];history:Publication[];telegram:{configured:boolean;mode:string}};
+type State={projects:Project[];history:Publication[];telegram:{configured:boolean;mode:string;serverSync?:boolean}};
 const uid=()=>crypto.randomUUID();
 const telegramApp=()=> (window as any).Telegram?.WebApp;
 const initData=()=>String(telegramApp()?.initData||new URLSearchParams(location.hash.slice(1)).get('tgWebAppData')||'');
@@ -29,24 +29,24 @@ function acquireResource(src:string){
     if(resources.size>48)for(const [k,v] of resources){if(resources.size<=48)break;if(!v.users&&v.url){URL.revokeObjectURL(v.url);resources.delete(k);}}
   }};
 }
-function decorateEmoji(root:HTMLElement){
+function decorateEmoji(root:HTMLElement,shareToken?:string){
   let active=true;
   const handles:ReturnType<typeof acquireResource>[]=[];
   for(const node of root.querySelectorAll<HTMLElement>('[data-emoji-id]')){
     const id=node.dataset.emojiId||'';if(!/^\d{1,20}$/.test(id))continue;
-    const h=acquireResource('/api/emoji/'+id);handles.push(h);
+    const h=acquireResource(shareToken?'/shared-emoji/'+shareToken+'/'+id:'/api/emoji/'+id);handles.push(h);
     h.promise.then(url=>{if(active&&node.isConnected){node.style.backgroundImage='url("'+url+'")';node.classList.add('emoji-image');}}).catch(()=>{});
   }
   return ()=>{active=false;handles.forEach(h=>h.release());};
 }
-function Formatted({html,className}:{html:string;className?:string}){
+function Formatted({html,className,shareToken}:{html:string;className?:string;shareToken?:string}){
   const ref=useRef<HTMLDivElement>(null);
-  useEffect(()=>ref.current?decorateEmoji(ref.current):undefined,[html]);
+  useEffect(()=>ref.current?decorateEmoji(ref.current,shareToken):undefined,[html,shareToken]);
   return <div ref={ref} className={className} dangerouslySetInnerHTML={{__html:cleanHtml(html)}}/>;
 }
-function EmojiIcon({id}:{id:string}){
+function EmojiIcon({id,shareToken}:{id:string;shareToken?:string}){
   const ref=useRef<HTMLSpanElement>(null);
-  useEffect(()=>ref.current?decorateEmoji(ref.current):undefined,[id]);
+  useEffect(()=>ref.current?decorateEmoji(ref.current,shareToken):undefined,[id,shareToken]);
   return /^\d{1,20}$/.test(id)?<span ref={ref}><span data-emoji-id={id}>🙂</span></span>:null;
 }
 function PrivateMedia({src,kind='image',alt=''}:{src:string;kind?:'image'|'video'|'audio'|'document';alt?:string}){
@@ -237,15 +237,32 @@ function App(){
     try {await api('/miniapp/claim','POST',{password});setPassword('');setClaim(false);const s:State=await api('/state?compact=1');setState(s);const p=s.projects.find(x=>x.name.includes('Studio Notes'))||s.projects[0];if(p){loaded.current.add(p.id);setSelected(p.id);latest.current=p;}}
     catch(e){notify((e as Error).message);}finally{setBusy(false);}
   }
+  async function watchPublicationSync(id:string,version:string,rev:number){
+    for(let i=0;i<18;i++){
+      await new Promise(r=>setTimeout(r,2500));
+      if(latest.current?.id!==id||revision.current!==rev)return;
+      try{
+        const job=await api('/projects/'+id+'/sync-status');
+        if(job.version!==version)continue;
+        if(job.state==='done'){setSyncState('В Telegram обновлено');return;}
+        if(job.state==='error'){setSyncState('Ошибка Telegram: '+job.detail);notify('Не удалось обновить пост: '+job.detail);return;}
+        if(job.state==='pending'||job.state==='running')setSyncState('Обновление в Telegram…');
+        else return;
+      }catch{return;}
+    }
+  }
   function persist(){
     const snapshot=latest.current, rev=revision.current;
     if(!snapshot || rev===savedRevision.current) return queue.current;
     queue.current=queue.current.catch(()=>{}).then(async()=>{
       if(rev<=savedRevision.current) return;
       try{
-        await api('/projects/'+snapshot.id,'PUT',snapshot);
+        const saved:Project=await api('/projects/'+snapshot.id,'PUT',snapshot);
         savedRevision.current=rev;
         if(revision.current===rev) setSaveState('Сохранено');
+        if(state?.telegram.serverSync&&snapshot.autoSync!==false&&state.history.some(h=>h.projectId===snapshot.id)){
+          setSyncState('Обновление в Telegram…');void watchPublicationSync(snapshot.id,saved.updatedAt,rev);
+        }
       }catch(e){setSaveState('Ошибка сохранения');notify((e as Error).message);throw e;}
     });
     return queue.current;
@@ -263,7 +280,6 @@ function App(){
     setSyncState('Обновление в Telegram…');
     const task=queue.current.catch(()=>{}).then(async()=>{
       if(latest.current?.id!==entry.projectId||revision.current!==rev)return;
-      if(dirty.current.has(entry.projectId)&&synced.current.get(entry.id)===dirty.current.get(entry.projectId)){setSyncState('В Telegram обновлено');return;}
       await api('/sync','POST',{publicationId:entry.id});
       synced.current.set(entry.id,dirty.current.get(entry.projectId)??rev);
       if(revision.current===rev){setSyncState('В Telegram обновлено');setState(s=>s?{...s,projects:s.projects.map(p=>p.id===entry.projectId?{...p,status:'published'}:p)}:s);}
@@ -272,7 +288,7 @@ function App(){
     try{await task;}catch(e){setSyncState('Ошибка обновления Telegram');notify((e as Error).message);throw e;}
   }
   useEffect(()=>{
-    if(!publication||!project||project.autoSync===false||!dirty.current.has(project.id)||synced.current.get(publication.id)===dirty.current.get(project.id))return;
+    if(state?.telegram.serverSync||!publication||!project||project.autoSync===false||!dirty.current.has(project.id)||synced.current.get(publication.id)===dirty.current.get(project.id))return;
     const t=window.setTimeout(()=>{void syncPost(publication).catch(()=>{});},2200);
     return ()=>window.clearTimeout(t);
   },[selected,project,publication]);
@@ -330,7 +346,7 @@ function App(){
   async function selectProject(p:Project){
     try {
       await persist();
-      if(latest.current?.id!==p.id&&publication&&project?.autoSync!==false&&dirty.current.has(publication.projectId)&&synced.current.get(publication.id)!==dirty.current.get(publication.projectId))
+      if(!state?.telegram.serverSync&&latest.current?.id!==p.id&&publication&&project?.autoSync!==false&&dirty.current.has(publication.projectId)&&synced.current.get(publication.id)!==dirty.current.get(publication.projectId))
         await syncPost(publication);
       p=await loadProject(p);
     }catch(e){notify((e as Error).message);return;}
@@ -450,6 +466,11 @@ function App(){
     }catch(e){setResult('Ошибка: '+(e as Error).message);}finally{setBusy(false);}
   }
   const openNew=()=>{setName('');setModal('new');};
+  async function revokeShare(){
+    if(!project||!confirm('Отключить старую браузерную ссылку на этот экран? Для новой ссылки потребуется обновить публикации.'))return;
+    try{await api('/projects/'+project.id+'/revoke-share','POST',{});synced.current.clear();notify('Старая ссылка отключена');}
+    catch(e){notify((e as Error).message);}
+  }
   const openPublish=()=>{setResult('');setModal('publish');};
   const switchPage=(p:Page)=>{setPage(p);setMobileNav(false);setSearch('');};
   const nav:[Page,React.ElementType,string][]=[['projects',LayoutGrid,'Проекты'],['editor',PenLine,'Редактор'],['history',History,'Публикации'],['settings',Settings2,'Настройки']];
@@ -475,7 +496,7 @@ function App(){
         </div></div>
         <div className="mobile-draft-bar">
           <button className="mobile-square" aria-label="К проектам" onClick={()=>switchPage('projects')}><ChevronLeft size={20}/></button>
-          <button className="mobile-draft-title" onClick={()=>{if(project){setName(project.name);setModal('rename');}}}><small>● {saveState==='Сохранено'?'Черновик':saveState}</small><strong>{project?.name||'Без названия'}</strong></button>
+          <button className="mobile-draft-title" onClick={()=>{if(project){setName(project.name);setModal('rename');}}}><small>● {syncState|| (saveState==='Сохранено'?'Черновик':saveState)}</small><strong>{project?.name||'Без названия'}</strong></button>
           <button className={'mobile-square '+(reordering?'mobile-selected':'')} aria-label="Порядок блоков" onClick={()=>setReordering(v=>!v)}><ArrowUpDown size={19}/></button>
           <button className="mobile-next" onClick={openPublish} disabled={!project}><Send size={16}/> Далее</button>
         </div>
@@ -486,6 +507,8 @@ function App(){
           <button onClick={()=>{setMobilePreview(v=>!v);setMobileOptions(false);}}>{mobilePreview?'Редактировать':'Предпросмотр'}</button>
           <button onClick={()=>{setMobileOptions(false);switchPage('settings');}}>Настройки</button>
           <button onClick={()=>{setMobileOptions(false);switchPage('history');}}>Публикации</button>
+          {publication&&project&&<button onClick={()=>{update({...project,autoSync:project.autoSync===false});setMobileOptions(false);}}>{project.autoSync===false?'Включить':'Выключить'} автообновление</button>}
+          <button onClick={()=>{setMobileOptions(false);void revokeShare();}}>Отключить браузерную ссылку</button>
           {publication&&<button onClick={()=>{setMobileOptions(false);void syncPost(publication).catch(()=>{});}}>Обновить в канале</button>}
         </div>}
       </header>}
@@ -506,6 +529,7 @@ function App(){
               <button className="secondary small" onClick={()=>void syncPost(publication).catch(()=>{})}>Обновить в канале</button>
               {syncState&&<small>{syncState}</small>}
             </div>}
+            <button className="share-revoke" onClick={()=>void revokeShare()}>Отключить браузерную ссылку на этот экран</button>
             <div className="doc-tabs">
               <button className={doc==='main'?'tab-active':''} onClick={()=>{setDoc('main');setPreviewDoc('main');}}><FileText size={16}/> Основной пост</button>
               <button className={doc==='ephemeral'?'tab-active':''} onClick={()=>{if(!project.ephemeral)createEphemeral();else{setDoc('ephemeral');setPreviewDoc('ephemeral');}}}><LockKeyhole size={16}/> Эфемерное</button>
@@ -578,7 +602,8 @@ function App(){
         <div className="search"><Search size={17}/><input placeholder="Поиск проектов" value={search} onChange={e=>setSearch(e.target.value)}/></div>
         <div className="project-cards">{state?.projects.filter(p=>p.name.toLowerCase().includes(search.toLowerCase())).map((p,i)=><button className="project-card" key={p.id} onClick={()=>void selectProject(p)}><span className={'project-icon tone-'+i%4}><FileText size={21}/></span><strong>{p.name}</strong><small>{p.status==='published'?'Опубликован':'Черновик'} · {new Date(p.updatedAt).toLocaleDateString('ru-RU')}</small><ChevronRight size={17}/></button>)}</div></main>}
       {page==='history'&&<main className="workspace secondary-page"><div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> ЖУРНАЛ</div><h1>Публикации</h1><p>История отправленных сообщений в Telegram.</p></div></div>
-        <div className="list-panel">{state?.history.length?state.history.map(h=><div className="history-row" key={h.id}><Send size={18}/><div><strong>{state.projects.find(p=>p.id===h.projectId)?.name}</strong><small>Канал {h.chatId} · message_id {h.messageId}</small></div><time>{new Date(h.createdAt).toLocaleString('ru-RU')}</time></div>):<div className="empty"><History size={28}/><strong>Публикаций пока нет</strong><span>Опубликованные сообщения появятся здесь.</span></div>}</div></main>}
+        <div className="list-panel">{state?.history.length?state.history.map(h=><div className="history-row" key={h.id}><Send size={18}/><div><strong>{state.projects.find(p=>p.id===h.projectId)?.name}</strong><small>Канал {h.chatId} · message_id {h.messageId}</small></div><time>{new Date(h.createdAt).toLocaleString('ru-RU')}</time>
+          <button className="secondary small" onClick={()=>{if(!confirm('Обновить это сообщение текущим черновиком?'))return;const p=state.projects.find(x=>x.id===h.projectId);if(p)void selectProject(p).then(()=>{if(latest.current?.id===p.id)return syncPost(h);}).catch(e=>notify(e.message));}}>Обновить</button></div>):<div className="empty"><History size={28}/><strong>Публикаций пока нет</strong><span>Опубликованные сообщения появятся здесь.</span></div>}</div></main>}
       {page==='settings'&&<main className="workspace secondary-page"><div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> ИНТЕГРАЦИИ</div><h1>Настройки</h1><p>Подключение Telegram Bot API.</p></div></div>
         <div className="settings-card"><div className="project-heading-icon"><Bot size={20}/></div><h2>Telegram-бот</h2><p>Токен хранится на сервере в переменной TELEGRAM_BOT_TOKEN файла .env. После изменения перезапустите сервер.</p>
         <div className="setting-status"><ShieldCheck size={17}/> {state?.telegram.configured?'Токен настроен на сервере':'Токен не настроен'}</div>
@@ -613,6 +638,7 @@ function App(){
       <div className="modal-head"><h2>{modal==='new'?'Новый проект':modal==='rename'?'Переименовать проект':modal==='publish'?'Публикация в Telegram':'Справка'}</h2><button className="icon-btn" onClick={()=>setModal(null)}><X size={19}/></button></div>
       {(modal==='new'||modal==='rename')&&<><label className="field">Название проекта<input autoFocus value={name} onChange={e=>setName(e.target.value)} onKeyDown={e=>{if(e.key==='Enter')void (modal==='new'?createProject():rename());}}/></label><button className="primary" disabled={!name.trim()||busy} onClick={()=>void (modal==='new'?createProject():rename())}>{modal==='new'?'Создать проект':'Сохранить'}</button></>}
       {modal==='publish'&&<><p>Отправьте основной пост в канал. Персональные сообщения будут доступны по связанным кнопкам.</p>
+        <p>Для переходов между экранами добавляется браузерная ссылка. Любой, у кого есть ссылка, сможет открыть соответствующий экран.</p>
         <label className="field">Проект<select value={selected} onChange={e=>{const p=state?.projects.find(x=>x.id===e.target.value);if(p)void selectProject(p);}}>{state?.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
         <label className="field">ID или username канала<input value={channel} onChange={e=>setChannel(e.target.value)} placeholder="@username или -100…"/></label>
         <div className="publish-summary"><Eye size={16}/> {project?.main.blocks.length} блоков · {project?.ephemeral?'с эфемерным сообщением':'без эфемерного сообщения'}</div>
@@ -653,4 +679,45 @@ function Preview({project,projects,doc,setDoc,loadProject}:{project:Project;proj
   <div className="privacy-note"><span><ShieldCheck size={19}/></span><div><strong>Приватный ответ</strong><p>Эфемерное сообщение увидит только пользователь, нажавший кнопку.</p></div></div>
   </aside>;
 }
-createRoot(document.getElementById('root')!).render(<App/>);
+function SharedViewer({token}:{token:string}){
+  const [view,setView]=useState<{name:string;blocks:Block[]}|null>(null);
+  const [error,setError]=useState('');
+  useEffect(()=>{
+    let active=true;
+    const load=async()=>{
+      if(document.visibilityState!=='visible')return;
+      try{
+        const r=await fetch('/api/shared/'+token,{cache:'no-store'});
+        if(!r.ok)throw Error('Экран недоступен');
+        const data=await r.json();if(active){setView(data);setError('');document.title=data.name+' · Rich Post Studio';}
+      }catch{if(active)setError('Не удалось загрузить экран');}
+    };
+    void load();const timer=window.setInterval(()=>void load(),20000);
+    const visible=()=>{void load();};document.addEventListener('visibilitychange',visible);
+    return ()=>{active=false;clearInterval(timer);document.removeEventListener('visibilitychange',visible);};
+  },[token]);
+  return <main className="shared-viewer">
+    <header><button className="mobile-square" onClick={()=>{if(document.referrer.startsWith(location.origin+'/s/'))history.back();else location.reload();}} aria-label="Назад"><ChevronLeft size={20}/></button><strong>{view?.name||'Экран'}</strong></header>
+    {!view&&<p>{error||'Загрузка…'}</p>}
+    {view&&<article>{view.blocks.map(b=>{
+      if(b.type==='button'){
+        const url=b.url||'';
+        const label=<>{b.emojiId&&<EmojiIcon id={b.emojiId} shareToken={token}/>} {b.label||'Кнопка'}</>;
+        if(b.action==='url'&&(/^(https?:\/\/|\/s\/[a-f0-9]{64}$)/i.test(url)))
+          return <a key={b.id} className="shared-button" href={url} {...(url.startsWith('http')?{target:'_blank',rel:'noreferrer noopener'}:{})}>{label} <ChevronRight size={16}/></a>;
+        if(b.action==='copy')return <button key={b.id} className="shared-button" onClick={()=>void navigator.clipboard?.writeText(b.copyText||'')}>{label}</button>;
+        return null;
+      }
+      if(b.type==='image')return b.src?<figure key={b.id}><img src={b.src} loading="lazy" decoding="async" alt={b.caption||''}/>{b.caption&&<figcaption>{b.caption}</figcaption>}</figure>:null;
+      if(galleryTypes.includes(b.type))return <div className="bubble-gallery" key={b.id}>{b.sources?.filter(Boolean).map((src,i)=><img src={src} key={i} loading="lazy" alt=""/>)}{b.caption&&<small>{b.caption}</small>}</div>;
+      if(mediaTypes.includes(b.type))return b.src?<div key={b.id}>{b.type==='document'?<a href={b.src} target="_blank" rel="noreferrer">📄 {b.caption||'Документ'}</a>:b.type==='video'||b.type==='animation'?<video src={b.src} controls preload="none"/>:<audio src={b.src} controls preload="none"/>}</div>:null;
+      if(b.type==='divider')return <hr key={b.id}/>;
+      if(b.type==='table')return <table key={b.id}><tbody>{b.rows?.map((row,i)=><tr key={i}>{row.map((cell,j)=>i===0?<th key={j}>{cell}</th>:<td key={j}>{cell}</td>)}</tr>)}</tbody></table>;
+      if(b.type==='details'||b.type==='expandable_quote')return <details key={b.id} open={b.open}><summary>{b.title||'Подробнее'}</summary><Formatted html={b.html||''} shareToken={token}/></details>;
+      if(['math','anchor','map'].includes(b.type))return <p key={b.id}>{b.type==='map'?('📍 '+b.latitude+', '+b.longitude):b.title}</p>;
+      return <Formatted key={b.id} className={'shared-'+b.type} html={b.html||''} shareToken={token}/>;
+    })}</article>}
+  </main>;
+}
+const sharedToken=location.pathname.match(/^\/s\/([a-f0-9]{64})$/)?.[1];
+createRoot(document.getElementById('root')!).render(sharedToken?<SharedViewer token={sharedToken}/>:<App/>);

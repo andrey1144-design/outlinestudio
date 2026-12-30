@@ -106,6 +106,33 @@ async function project(e:Env,id:string):Promise<Project|null>{
   const row=await sql(e,'SELECT body FROM projects WHERE id=?',id).first<{body:string}>();
   return row?JSON.parse(row.body):null;
 }
+async function shareToken(e:Env,id:string):Promise<string>{
+  const existing=await sql(e,'SELECT token FROM screen_shares WHERE project_id=?',id).first<{token:string}>();
+  if(existing)return existing.token;
+  const token=(crypto.randomUUID()+crypto.randomUUID()).replaceAll('-','');
+  await sql(e,'INSERT OR IGNORE INTO screen_shares(project_id,token) VALUES(?,?)',id,token).run();
+  const row=await sql(e,'SELECT token FROM screen_shares WHERE project_id=?',id).first<{token:string}>();
+  if(!row)fail('Не удалось создать ссылку на экран');return row.token;
+}
+async function sharedProject(e:Env,token:string):Promise<Project|null>{
+  if(!/^[a-f0-9]{64}$/.test(token))return null;
+  const row=await sql(e,'SELECT project_id FROM screen_shares WHERE token=?',token).first<{project_id:string}>();
+  return row?project(e,row.project_id):null;
+}
+async function sharedView(e:Env,token:string){
+  const p=await sharedProject(e,token);if(!p)return null;
+  const media=(src?:string)=>src?.startsWith('/media/')?'/shared-media/'+token+'/'+encodeURIComponent(src.slice(7)):src;
+  const blocks=[];
+  for(const b of p.main.blocks){
+    const block={...b,src:media(b.src),sources:b.sources?.map(s=>media(s)||'')};
+    if(b.type==='button'&&b.action==='screen'&&b.target){
+      block.url='/s/'+await shareToken(e,b.target);block.action='url';
+    }else if(b.type==='button'&&b.action==='ephemeral'){block.action='disabled';}
+    delete block.target;
+    blocks.push(block);
+  }
+  return {name:p.name,blocks};
+}
 function validate(p:any,original:Project):Project {
   if(typeof p.name!=='string'||!p.name.trim()||p.name.length>120)fail('Некорректное название');
   const seen=new Set<string>();
@@ -210,7 +237,13 @@ async function compile(e:Env,post:Post,origin:string){
         if(!b.target||!uuid.test(b.id))fail('Кнопка не связана с документом');
         button.callback_data='rp:'+b.id.replaceAll('-','');
       }else fail('Некорректная ссылка кнопки');
-      row.push(button);if(row.length===8)flush();continue;
+      row.push(button);if(row.length===8)flush();
+      if(b.action==='screen'&&b.target){
+        const token=await shareToken(e,b.target);
+        row.push({text:'↗ Экран в браузере',url:origin+'/s/'+token});
+        if(row.length===8)flush();
+      }
+      continue;
     }
     flush();
     const text=richText(b.html||'');
@@ -250,6 +283,55 @@ async function rememberMedia(e:Env,refs:string[],message:any){
   const bot=e.TELEGRAM_BOT_TOKEN?.split(':')[0]||'';
   const statements=refs.flatMap((src,i)=>src.startsWith('/media/')&&ids[i]?[sql(e,'INSERT OR REPLACE INTO telegram_media VALUES(?,?,?)',bot,src,ids[i])]:[]);
   if(statements.length)try{await e.DB.batch(statements);}catch{/* cache is optional */}
+}
+async function syncEntry(e:Env,entry:any,origin:string,expected?:string){
+  const p=await project(e,entry.project_id);if(!p)fail('Проект не найден');
+  if(expected&&p.updatedAt!==expected)return false;
+  const c=await compile(e,p.main,origin);
+  if(expected){
+    const row=await sql(e,'SELECT updated_at FROM projects WHERE id=?',p.id).first<{updated_at:string}>();
+    if(row?.updated_at!==expected)return false;
+  }
+  try{
+    const result=await sendRich(e,{chat_id:entry.chat_id,message_id:entry.message_id,rich_message:c.rich_message},c.files,'editMessageText');
+    await rememberMedia(e,c.mediaRefs,result);
+  }catch(error){if(!(error instanceof Error)||!error.message.includes('message is not modified'))throw error;}
+  await sql(e,"UPDATE projects SET body=json_set(body,'$.status','published') WHERE id=? AND updated_at=?",p.id,p.updatedAt).run();
+  return true;
+}
+const pause=(ms:number)=>new Promise<void>(r=>setTimeout(r,ms));
+async function runPublicationSync(e:Env,id:string,version:string,origin:string){
+  await pause(2200);
+  const lease=uid();
+  let locked=false;
+  for(let i=0;i<7;i++){
+    const row=await sql(e,'UPDATE publication_sync SET lease_until=?,lease_id=?,state=\'running\' WHERE project_id=? AND version=? AND lease_until<? RETURNING project_id',
+      Date.now()+15000,lease,id,version,Date.now()).first();
+    if(row){locked=true;break;}
+    const current=await sql(e,'SELECT version FROM publication_sync WHERE project_id=?',id).first<{version:string}>();
+    if(current?.version!==version)return;
+    await pause(1800);
+  }
+  if(!locked)return;
+  try{
+    const entry=await sql(e,'SELECT * FROM publications WHERE project_id=? ORDER BY created_at DESC LIMIT 1',id).first<any>();
+    if(!entry)fail('Публикация не найдена');
+    const done=await syncEntry(e,entry,origin,version);
+    await sql(e,'UPDATE publication_sync SET state=?,detail=\'\' WHERE project_id=? AND version=?',done?'done':'superseded',id,version).run();
+  }catch(error){
+    const detail=error instanceof Error?error.message:'Ошибка Telegram';
+    await sql(e,'UPDATE publication_sync SET state=\'error\',detail=? WHERE project_id=? AND version=?',
+      (e.TELEGRAM_BOT_TOKEN?detail.replaceAll(e.TELEGRAM_BOT_TOKEN,'[скрыто]'):detail).slice(0,250),id,version).run();
+  }finally{
+    await sql(e,'UPDATE publication_sync SET lease_until=0,lease_id=NULL WHERE project_id=? AND lease_id=?',id,lease).run();
+  }
+}
+async function queuePublicationSync(e:Env,p:Project,origin:string,ctx?:{waitUntil(p:Promise<unknown>):void}){
+  if(p.autoSync===false||!ctx)return;
+  const entry=await sql(e,'SELECT id FROM publications WHERE project_id=? ORDER BY created_at DESC LIMIT 1',p.id).first();
+  if(!entry)return;
+  await sql(e,"INSERT INTO publication_sync(project_id,version,state,detail) VALUES(?,?,'pending','') ON CONFLICT(project_id) DO UPDATE SET version=excluded.version,state='pending',detail=''",p.id,p.updatedAt).run();
+  ctx.waitUntil(runPublicationSync(e,p.id,p.updatedAt,origin).catch(()=>{}));
 }
 async function sendRich(e:Env,payload:Record<string,unknown>,files:Map<string,Blob>,method='sendRichMessage'){
   if(!files.size)return tg(e,method,payload);
@@ -333,9 +415,42 @@ function fileKind(bytes:Uint8Array):{ext:string;mime:string}|null {
   return null;
 }
 export default {
-  async fetch(req:Request,e:Env):Promise<Response>{
+  async fetch(req:Request,e:Env,ctx?:{waitUntil(p:Promise<unknown>):void}):Promise<Response>{
     const url=new URL(req.url),path=url.pathname,origin=url.origin;
     try {
+      if(req.method==='GET'){
+        const view=path.match(/^\/api\/shared\/([a-f0-9]{64})$/);
+        if(view){const data=await sharedView(e,view[1]);return data?json(data):json({error:'Экран не найден'},404);}
+        const media=path.match(/^\/shared-media\/([a-f0-9]{64})\/([a-zA-Z0-9.-]+)$/);
+        if(media){
+          const p=await sharedProject(e,media[1]),key=media[2],src='/media/'+key;
+          if(!p||!p.main.blocks.some(b=>b.src===src||b.sources?.includes(src)))return new Response(null,{status:404});
+          if(key==='cover.png')return e.ASSETS.fetch(new Request(origin+'/cover.png'));
+          if(!/^[0-9a-f-]{36}\.(png|jpg|webp|mp4|mp3|m4a|ogg|webm|pdf|gif)$/i.test(key))return new Response(null,{status:404});
+          const blob=await mediaBlob(e,key);if(!blob)return new Response(null,{status:404});
+          const headers:Record<string,string>={'Content-Type':blob.type,'Cache-Control':'private, max-age=60','Accept-Ranges':'bytes','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'};
+          const range=req.headers.get('Range')?.match(/^bytes=(\d+)-(\d*)$/);
+          if(range){
+            const start=Number(range[1]),end=Math.min(range[2]?Number(range[2]):blob.size-1,blob.size-1);
+            if(start>end||start>=blob.size)return new Response(null,{status:416,headers:{'Content-Range':'bytes */'+blob.size}});
+            headers['Content-Range']='bytes '+start+'-'+end+'/'+blob.size;headers['Content-Length']=String(end-start+1);
+            return new Response(blob.slice(start,end+1,blob.type),{status:206,headers});
+          }
+          return new Response(blob,{headers});
+        }
+        const emoji=path.match(/^\/shared-emoji\/([a-f0-9]{64})\/(\d{1,20})$/);
+        if(emoji){
+          const p=await sharedProject(e,emoji[1]),id=emoji[2];
+          if(!p||!p.main.blocks.some(b=>b.emojiId===id||(b.html||'').includes('data-emoji-id="'+id+'"')))return new Response(null,{status:404});
+          const blob=await emojiBlob(e,id);
+          return new Response(blob,{headers:{'Content-Type':blob.type,'Cache-Control':'private, max-age=86400','X-Content-Type-Options':'nosniff'}});
+        }
+        if(/^\/s\/[a-f0-9]{64}$/.test(path)){
+          const r=await e.ASSETS.fetch(new Request(origin+'/'));
+          const headers=new Headers(r.headers);headers.set('Referrer-Policy','no-referrer');headers.set('Cache-Control','no-store');
+          return new Response(r.body,{status:r.status,headers});
+        }
+      }
       if(path==='/telegram/webhook'&&req.method==='POST'){
         const secret=req.headers.get('X-Telegram-Bot-Api-Secret-Token')||'';
         if(!e.TELEGRAM_WEBHOOK_SECRET||!await equal(secret,e.TELEGRAM_WEBHOOK_SECRET))return json({error:'Forbidden'},403);
@@ -393,9 +508,19 @@ export default {
           const row=await sql(e,'SELECT updated_at FROM projects WHERE id=?',url.searchParams.get('id')||'').first<{updated_at:string}>();
           return row?json({updatedAt:row.updated_at}):json({error:'Проект не найден'},404);
         }
+        const syncStatus=path.match(/^\/api\/projects\/([0-9a-f-]+)\/sync-status$/);
+        if(syncStatus&&req.method==='GET'){
+          const row=await sql(e,'SELECT version,state,detail FROM publication_sync WHERE project_id=?',syncStatus[1]).first();
+          return json(row||{state:'none'});
+        }
         if(path==='/api/telegram/diagnostics'&&req.method==='GET'){
           const events=await sql(e,'SELECT created_at,stage,detail FROM screen_diagnostics ORDER BY id DESC LIMIT 20').all();
           return json({events:events.results});
+        }
+        const revoke=path.match(/^\/api\/projects\/([0-9a-f-]+)\/revoke-share$/);
+        if(revoke&&req.method==='POST'){
+          await sql(e,'DELETE FROM screen_shares WHERE project_id=?',revoke[1]).run();
+          return json({ok:true});
         }
         if(path==='/api/state'&&req.method==='GET'){
           await seed(e);
@@ -406,7 +531,7 @@ export default {
             rows=await sql(e,`SELECT CASE WHEN id=? THEN body WHEN json_type(body,'$.ephemeral')='object' THEN json_set(body,'$.main.blocks',json('[]'),'$.ephemeral.blocks',json('[]')) ELSE json_set(body,'$.main.blocks',json('[]')) END AS body FROM projects ORDER BY updated_at DESC`,choice?.id||'').all<{body:string}>();
           }else rows=await sql(e,'SELECT body FROM projects ORDER BY updated_at DESC').all<{body:string}>();
           const projects=rows.results.map(r=>JSON.parse(r.body) as Project);
-          return json({projects,history:h.results.map(r=>({id:r.id,projectId:r.project_id,chatId:r.chat_id,messageId:r.message_id,createdAt:r.created_at})),telegram:{configured:!!e.TELEGRAM_BOT_TOKEN,mode:'webhook'}});
+          return json({projects,history:h.results.map(r=>({id:r.id,projectId:r.project_id,chatId:r.chat_id,messageId:r.message_id,createdAt:r.created_at})),telegram:{configured:!!e.TELEGRAM_BOT_TOKEN,mode:'webhook',serverSync:true}});
         }
         if(path==='/api/projects'&&req.method==='POST'){
           const body=await req.json() as any;return json(await save(e,fresh(String(body.name||'Новый проект').trim().slice(0,120)),true),201);
@@ -415,7 +540,11 @@ export default {
         if(match){
           const p=await project(e,match[1]);if(!p)return json({error:'Проект не найден'},404);
           if(req.method==='GET')return json(p);
-          if(req.method==='PUT')return json(await save(e,validate(await req.json(),p)));
+          if(req.method==='PUT'){
+            const saved=await save(e,validate(await req.json(),p));
+            await queuePublicationSync(e,saved,origin,ctx);
+            return json(saved);
+          }
         }
         if(path==='/api/media'&&req.method==='POST'){
           if(Number(req.headers.get('Content-Length')||0)>21*1024*1024)fail('Файл слишком большой');
@@ -455,20 +584,14 @@ export default {
           p.status='published';
           await e.DB.batch([
             sql(e,'INSERT INTO publications VALUES(?,?,?,?,?)',entry.id,p.id,entry.chatId,entry.messageId,entry.createdAt),
-            sql(e,'UPDATE projects SET body=? WHERE id=?',JSON.stringify(p),p.id)
+            sql(e,"UPDATE projects SET body=json_set(body,'$.status','published') WHERE id=? AND updated_at=?",p.id,p.updatedAt)
           ]);return json(entry);
         }
         if(path==='/api/sync'&&req.method==='POST'){
           const b=await req.json() as any;
           const entry=await sql(e,'SELECT * FROM publications WHERE id=?',String(b.publicationId||'')).first<any>();
           if(!entry)fail('Публикация не найдена');
-          const p=await project(e,entry.project_id);if(!p)fail('Проект не найден');
-          const c=await compile(e,p.main,origin);
-          try{
-            const result=await sendRich(e,{chat_id:entry.chat_id,message_id:entry.message_id,rich_message:c.rich_message},c.files,'editMessageText');
-            await rememberMedia(e,c.mediaRefs,result);
-          }catch(error){if(!(error instanceof Error)||!error.message.includes('message is not modified'))throw error;}
-          await sql(e,'UPDATE projects SET body=? WHERE id=?',JSON.stringify({...p,status:'published'}),p.id).run();
+          await syncEntry(e,entry,origin);
           return json({ok:true});
         }
         return json({error:'Маршрут не найден'},404);

@@ -9,3 +9,5 @@ CREATE TABLE IF NOT EXISTS miniapp_settings (key TEXT PRIMARY KEY, value TEXT NO
 CREATE TABLE IF NOT EXISTS view_origins (chat_id TEXT NOT NULL, ephemeral_id INTEGER NOT NULL, user_id INTEGER NOT NULL, project_id TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(chat_id,ephemeral_id,user_id));
 CREATE TABLE IF NOT EXISTS telegram_media (bot_id TEXT NOT NULL, src TEXT NOT NULL, file_id TEXT NOT NULL, PRIMARY KEY(bot_id,src));
 CREATE TABLE IF NOT EXISTS screen_diagnostics (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, stage TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS screen_shares (project_id TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS publication_sync (project_id TEXT PRIMARY KEY, version TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0, lease_id TEXT);

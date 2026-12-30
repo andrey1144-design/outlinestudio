@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS publication_sync (project_id TEXT PRIMARY KEY, version TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0, lease_id TEXT);
