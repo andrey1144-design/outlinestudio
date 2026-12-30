@@ -34,6 +34,7 @@ export interface Project {
   id: string; name: string; main: Post; ephemeral: Post | null;
   updatedAt: string; createdAt: string; status: 'draft' | 'published';
   autoSync?: boolean;
+  browserLinks?: boolean;
 }
 export interface Publication {
   id: string; projectId: string; chatId: string; messageId: number; createdAt: string;

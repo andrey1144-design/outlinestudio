@@ -119,27 +119,37 @@ async function project(e:Env,id:string):Promise<Project|null>{
   const row=await sql(e,'SELECT body FROM projects WHERE id=?',id).first<{body:string}>();
   return row?JSON.parse(row.body):null;
 }
-async function shareToken(e:Env,id:string):Promise<string>{
-  const existing=await sql(e,'SELECT token FROM screen_shares WHERE project_id=?',id).first<{token:string}>();
+async function shareToken(e:Env,id:string,source:string):Promise<string>{
+  const owner=await project(e,source);
+  if(!owner?.browserLinks)fail('Браузерные ссылки отключены');
+  const key=source+':'+id;
+  const existing=await sql(e,'SELECT token FROM screen_shares WHERE project_id=?',key).first<{token:string}>();
   if(existing)return existing.token;
   const token=(crypto.randomUUID()+crypto.randomUUID()).replaceAll('-','');
-  await sql(e,'INSERT OR IGNORE INTO screen_shares(project_id,token) VALUES(?,?)',id,token).run();
-  const row=await sql(e,'SELECT token FROM screen_shares WHERE project_id=?',id).first<{token:string}>();
+  await sql(e,'INSERT OR IGNORE INTO screen_shares(project_id,token) VALUES(?,?)',key,token).run();
+  const row=await sql(e,'SELECT token FROM screen_shares WHERE project_id=?',key).first<{token:string}>();
   if(!row)fail('Не удалось создать ссылку на экран');return row.token;
 }
 async function sharedProject(e:Env,token:string):Promise<Project|null>{
   if(!/^[a-f0-9]{64}$/.test(token))return null;
   const row=await sql(e,'SELECT project_id FROM screen_shares WHERE token=?',token).first<{project_id:string}>();
-  return row?project(e,row.project_id):null;
+  if(!row)return null;
+  const [source,target]=row.project_id.includes(':')?row.project_id.split(':'):[null,row.project_id];
+  if(source&&!(await project(e,source))?.browserLinks)return null;
+  return project(e,target);
 }
 async function sharedView(e:Env,token:string){
   const p=await sharedProject(e,token);if(!p)return null;
+  const link=await sql(e,'SELECT project_id FROM screen_shares WHERE token=?',token).first<{project_id:string}>();
+  const source=link?.project_id.includes(':')?link.project_id.split(':')[0]:p.id;
+  const sharing=(await project(e,source))?.browserLinks===true;
   const media=(src?:string)=>src?.startsWith('/media/')?'/shared-media/'+token+'/'+encodeURIComponent(src.slice(7)):src;
   const blocks=[];
   for(const b of p.main.blocks){
     const block={...b,src:media(b.src),sources:b.sources?.map(s=>media(s)||'')};
     if(b.type==='button'&&b.action==='screen'&&b.target){
-      block.url='/s/'+await shareToken(e,b.target);block.action='url';
+      if(sharing){block.url='/s/'+await shareToken(e,b.target,source);block.action='url';}
+      else block.action='disabled';
     }else if(b.type==='button'&&b.action==='ephemeral'){block.action='disabled';}
     delete block.target;
     blocks.push(block);
@@ -180,7 +190,7 @@ function validate(p:any,original:Project):Project {
   const main=post(p.main);if(main.id!==original.main.id)fail('Некорректный основной документ');
   const ephemeral=p.ephemeral?post(p.ephemeral):null;
   if(ephemeral?.id===main.id)fail('Документы должны различаться');
-  return {...original,name:p.name.trim(),main,ephemeral,autoSync:p.autoSync!==false,status:'draft',updatedAt:now()};
+  return {...original,name:p.name.trim(),main,ephemeral,autoSync:p.autoSync!==false,browserLinks:p.browserLinks===true,status:'draft',updatedAt:now()};
 }
 async function save(e:Env,p:Project,create=false){
   const statements=[
@@ -188,6 +198,7 @@ async function save(e:Env,p:Project,create=false){
       ...(create?[p.id,JSON.stringify(p),p.updatedAt]:[JSON.stringify(p),p.updatedAt,p.id])),
     sql(e,'DELETE FROM callbacks WHERE project_id=?',p.id)
   ];
+  if(!p.browserLinks)statements.push(sql(e,'DELETE FROM screen_shares WHERE project_id LIKE ?',p.id+':%'));
   for(const doc of [p.main,p.ephemeral]) if(doc)for(const b of doc.blocks)
     if(b.type==='button'&&b.action==='ephemeral'&&p.ephemeral&&b.target===p.ephemeral.id)
       statements.push(sql(e,'INSERT INTO callbacks(data,project_id,button_id,target_id) VALUES(?,?,?,?)','rp:'+b.id.replaceAll('-',''),p.id,b.id,b.target));
@@ -215,7 +226,7 @@ async function seed(e:Env){
     sql(e,'INSERT OR IGNORE INTO callbacks VALUES(?,?,?,?)','rp:'+button.replaceAll('-',''),p.id,button,p.ephemeral.id)
   ]);
 }
-async function compile(e:Env,post:Post,origin:string){
+async function compile(e:Env,post:Post,origin:string,source:Project){
   const blocks:any[]=[],files=new Map<string,Blob>();
   const mediaRefs:string[]=[];
   const botId=e.TELEGRAM_BOT_TOKEN?.split(':')[0]||'';
@@ -251,8 +262,8 @@ async function compile(e:Env,post:Post,origin:string){
         button.callback_data='rp:'+b.id.replaceAll('-','');
       }else fail('Некорректная ссылка кнопки');
       row.push(button);if(row.length===8)flush();
-      if(b.action==='screen'&&b.target){
-        const token=await shareToken(e,b.target);
+      if(b.action==='screen'&&b.target&&source.browserLinks){
+        const token=await shareToken(e,b.target,source.id);
         row.push({text:'↗ Экран в браузере',url:origin+'/s/'+token});
         if(row.length===8)flush();
       }
@@ -305,7 +316,7 @@ async function rememberMedia(e:Env,refs:string[],message:any){
 async function syncEntry(e:Env,entry:any,origin:string,expected?:string){
   const p=await project(e,entry.project_id);if(!p)fail('Проект не найден');
   if(expected&&p.updatedAt!==expected)return {done:false,warning:''};
-  const c=await compile(e,p.main,origin);
+  const c=await compile(e,p.main,origin,p);
   if(expected){
     const row=await sql(e,'SELECT updated_at FROM projects WHERE id=?',p.id).first<{updated_at:string}>();
     if(row?.updated_at!==expected)return {done:false,warning:''};
@@ -400,7 +411,7 @@ async function callback(e:Env,q:any,origin:string){
   if(!target||!targetDoc||(b.action==='ephemeral'&&targetDoc.id!==m.target_id)){await reject('missing_target','Экран недоступен');return;}
   let stage='compile';
   try{
-    const c=await compile(e,targetDoc,origin);
+    const c=await compile(e,targetDoc,origin,target);
     const document=b.action==='screen'?'main':'ephemeral';
     if(ephemeral && (view || b.action==='screen')){
       stage='edit_ephemeral';
@@ -560,7 +571,14 @@ export default {
         }
         const revoke=path.match(/^\/api\/projects\/([0-9a-f-]+)\/revoke-share$/);
         if(revoke&&req.method==='POST'){
-          await sql(e,'DELETE FROM screen_shares WHERE project_id=?',revoke[1]).run();
+          await sql(e,'DELETE FROM screen_shares WHERE project_id=? OR project_id LIKE ?',revoke[1],'%:'+revoke[1]).run();
+          return json({ok:true});
+        }
+        const legacyRevoke=path.match(/^\/api\/projects\/([0-9a-f-]+)\/revoke-legacy-links$/);
+        if(legacyRevoke&&req.method==='POST'){
+          const p=await project(e,legacyRevoke[1]);if(!p)fail('Проект не найден');
+          const targets=[...new Set([p.main,p.ephemeral].flatMap(d=>(d?.blocks||[]).filter(b=>b.action==='screen'&&b.target).map(b=>b.target!)))];
+          if(targets.length)await e.DB.batch(targets.map(id=>sql(e,'DELETE FROM screen_shares WHERE project_id=?',id)));
           return json({ok:true});
         }
         if(path==='/api/state'&&req.method==='GET'){
@@ -617,8 +635,8 @@ export default {
         if(path==='/api/publish'&&req.method==='POST'){
           const b=await req.json() as any,p=await project(e,String(b.projectId));
           if(!p)fail('Проект не найден');
-          const ch=await channel(e,String(b.chatId||'').trim()),c=await compile(e,p.main,origin);
-          if(p.ephemeral)await compile(e,p.ephemeral,origin);
+          const ch=await channel(e,String(b.chatId||'').trim()),c=await compile(e,p.main,origin,p);
+          if(p.ephemeral)await compile(e,p.ephemeral,origin,p);
           const result=await sendRich(e,{chat_id:ch.chatId,rich_message:c.rich_message},c.files);
           await rememberMedia(e,c.mediaRefs,result);
           const entry={id:uid(),projectId:p.id,chatId:String(result.chat.id),messageId:result.message_id,createdAt:now()};

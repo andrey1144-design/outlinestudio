@@ -59,5 +59,5 @@ export function validateContent(input:any, original:Project):Project {
     const owner=db.prepare('SELECT projectId FROM EphemeralPosts WHERE id=?').get(ephemeral.id) as any;
     if(owner && owner.projectId!==original.id) throw new Error('Документ принадлежит другому проекту');
   }
-  return {...original,name,main,ephemeral,autoSync:input.autoSync!==false,updatedAt:new Date().toISOString()};
+  return {...original,name,main,ephemeral,autoSync:input.autoSync!==false,browserLinks:input.browserLinks===true,updatedAt:new Date().toISOString()};
 }

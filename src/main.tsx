@@ -191,7 +191,7 @@ function App(){
   const [doc,setDoc]=useState<Doc>('main');
   const [previewDoc,setPreviewDoc]=useState<Doc>('main');
   const [saveState,setSaveState]=useState('Сохранено');
-  const [modal,setModal]=useState<'new'|'publish'|'rename'|'help'|null>(null);
+  const [modal,setModal]=useState<'new'|'publish'|'rename'|'help'|'projectSettings'|null>(null);
   const [addOpen,setAddOpen]=useState(false);
   const [mobileNav,setMobileNav]=useState(false);
   const [emojiOpen,setEmojiOpen]=useState(false);
@@ -540,9 +540,9 @@ function App(){
     }catch(e){setResult('Ошибка: '+(e as Error).message);}finally{setBusy(false);}
   }
   const openNew=()=>{setName('');setModal('new');};
-  async function revokeShare(){
-    if(!project||!confirm('Отключить старую браузерную ссылку на этот экран? Для новой ссылки потребуется обновить публикации.'))return;
-    try{await api('/projects/'+project.id+'/revoke-share','POST',{});synced.current.clear();notify('Старая ссылка отключена');}
+  async function revokeLegacyLinks(){
+    if(!project||!confirm('Старые ссылки на связанные экраны используются и в других постах. Отозвать их во всех публикациях?'))return;
+    try{await api('/projects/'+project.id+'/revoke-legacy-links','POST',{});notify('Старые ссылки отозваны');}
     catch(e){notify((e as Error).message);}
   }
   const openPublish=()=>{setResult('');setModal('publish');};
@@ -565,6 +565,7 @@ function App(){
     <div className={'main-shell '+(page==='editor'?'composer-shell':'')}>
       {page==='editor'&&<header className="mobile-composer-header">
         <div className="mobile-app-title"><strong>Rich Post Studio</strong><div>
+          <button aria-label="Настройки проекта" onClick={()=>{setMobileOptions(false);setModal('projectSettings');}}><Settings2 size={19}/></button>
           <button aria-label="Меню" onClick={()=>setMobileOptions(v=>!v)}><MoreVertical size={19}/></button>
           <button aria-label="Закрыть студию" onClick={()=>{if(telegramApp()?.close)telegramApp().close();else switchPage('projects');}}><X size={20}/></button>
         </div></div>
@@ -579,11 +580,8 @@ function App(){
           <button onClick={()=>{setDoc('main');setPreviewDoc('main');setMobileOptions(false);setMobilePreview(false);}}>Основной пост</button>
           <button onClick={()=>{if(!project?.ephemeral)createEphemeral();else{setDoc('ephemeral');setPreviewDoc('ephemeral');}setMobileOptions(false);setMobilePreview(false);}}>Эфемерное сообщение</button>
           <button onClick={()=>{setMobilePreview(v=>!v);setMobileOptions(false);}}>{mobilePreview?'Редактировать':'Предпросмотр'}</button>
-          <button onClick={()=>{setMobileOptions(false);switchPage('settings');}}>Настройки</button>
+          <button onClick={()=>{setMobileOptions(false);switchPage('settings');}}>Настройки бота</button>
           <button onClick={()=>{setMobileOptions(false);switchPage('history');}}>Публикации</button>
-          {publication&&project&&<button onClick={()=>{update({...project,autoSync:project.autoSync===false});setMobileOptions(false);}}>{project.autoSync===false?'Включить':'Выключить'} автообновление</button>}
-          <button onClick={()=>{setMobileOptions(false);void revokeShare();}}>Отключить браузерную ссылку</button>
-          {publication&&<button onClick={()=>{setMobileOptions(false);void syncPost(publication).catch(()=>{});}}>Обновить в канале</button>}
         </div>}
       </header>}
       <header className="topbar"><button className="icon-btn mobile-menu" onClick={()=>setMobileNav(true)}><Menu size={21}/></button>
@@ -597,13 +595,12 @@ function App(){
         <div className="editor-grid">
           <section className="editor-column">
             <div className="project-heading"><div className="project-heading-icon"><FileText size={19}/></div><div className="project-heading-text"><span>ТЕКУЩИЙ ПРОЕКТ</span><strong>{project.name}</strong></div>
-              <button className="icon-btn" title="Переименовать проект" onClick={()=>{setName(project.name);setModal('rename');}}><MoreHorizontal size={21}/></button></div>
+              <button className="icon-btn" title="Переименовать проект" onClick={()=>{setName(project.name);setModal('rename');}}><MoreHorizontal size={21}/></button>
+              <button className="icon-btn" title="Настройки проекта" onClick={()=>setModal('projectSettings')}><Settings2 size={20}/></button></div>
             {publication&&<div className="sync-controls">
-              <label className="check-label"><input type="checkbox" checked={project.autoSync!==false} onChange={e=>update({...project,autoSync:e.target.checked})}/> Автообновление последней публикации</label>
               <button className="secondary small" onClick={()=>void syncPost(publication).catch(()=>{})}>Обновить в канале</button>
               {syncState&&<small>{syncState}</small>}
             </div>}
-            <button className="share-revoke" onClick={()=>void revokeShare()}>Отключить браузерную ссылку на этот экран</button>
             <div className="doc-tabs">
               <button className={doc==='main'?'tab-active':''} onClick={()=>{setDoc('main');setPreviewDoc('main');}}><FileText size={16}/> Основной пост</button>
               <button className={doc==='ephemeral'?'tab-active':''} onClick={()=>{if(!project.ephemeral)createEphemeral();else{setDoc('ephemeral');setPreviewDoc('ephemeral');}}}><LockKeyhole size={16}/> Эфемерное</button>
@@ -707,11 +704,21 @@ function App(){
         premiumIds={(state?.projects||[]).flatMap(p=>[p.main,p.ephemeral].flatMap(d=>(d?.blocks||[]).flatMap(b=>[...(b.html||'').matchAll(/data-emoji-id="(\d{1,20})"/g)].map(m=>m[1]).concat(b.emojiId?[b.emojiId]:[]))))}/>}
     </div>
     {modal&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setModal(null);}}><div className="modal" role="dialog" aria-modal="true">
-      <div className="modal-head"><h2>{modal==='new'?'Новый проект':modal==='rename'?'Переименовать проект':modal==='publish'?'Публикация в Telegram':'Справка'}</h2><button className="icon-btn" onClick={()=>setModal(null)}><X size={19}/></button></div>
+      <div className="modal-head"><h2>{modal==='new'?'Новый проект':modal==='rename'?'Переименовать проект':modal==='publish'?'Публикация в Telegram':modal==='projectSettings'?'Настройки проекта':'Справка'}</h2><button className="icon-btn" onClick={()=>setModal(null)}><X size={19}/></button></div>
+      {modal==='projectSettings'&&project&&<>
+        <p>{project.name}</p>
+        <label className="check-label"><input type="checkbox" checked={project.browserLinks===true} onChange={e=>update({...project,browserLinks:e.target.checked})}/> Добавлять кнопку «Экран в браузере»</label>
+        <small className="field-note">По умолчанию выключено. Переходы по кнопкам внутри Telegram продолжают работать. Чтобы убрать кнопку из уже опубликованного поста, обновите его в канале.</small>
+        <label className="check-label"><input type="checkbox" checked={project.autoSync!==false} onChange={e=>update({...project,autoSync:e.target.checked})}/> Автоматически обновлять последнюю публикацию</label>
+        {publication&&<button className="secondary" onClick={()=>{setModal(null);void syncPost(publication).catch(()=>{});}}>{project.browserLinks?'Обновить в канале':'Обновить в канале без браузерной кнопки'}</button>}
+        <button className="secondary" onClick={()=>{setModal(null);setResult('');switchPage('settings');}}><Settings2 size={16}/> Настройки бота</button>
+        {state?.telegram.serverSync&&<details><summary>Ранее созданные ссылки</summary><p>Старые ссылки на связанные экраны могли использоваться в других постах. Отзыв отключит их во всех публикациях.</p><button className="secondary" onClick={()=>void revokeLegacyLinks()}>Отозвать старые ссылки из этого поста</button></details>}
+        <button className="primary" onClick={()=>{setModal(null);void persist().catch(()=>{});}}>Готово</button>
+      </>}
       {(modal==='new'||modal==='rename')&&<><label className="field">Название проекта<input autoFocus value={name} onChange={e=>setName(e.target.value)} onKeyDown={e=>{if(e.key==='Enter')void (modal==='new'?createProject():rename());}}/></label><button className="primary" disabled={!name.trim()||busy} onClick={()=>void (modal==='new'?createProject():rename())}>{modal==='new'?'Создать проект':'Сохранить'}</button></>}
       {modal==='publish'&&<><p>Отправьте основной пост в канал. Персональные сообщения будут доступны по связанным кнопкам.</p>
         {project?.main.blocks.some(b=>b.emojiId||b.html?.includes('data-emoji-id='))&&<div className="warning">Для премиум-эмодзи в канале Telegram требует дополнительное имя бота, приобретённое на Fragment. Без этого Telegram может показать обычные символы. <a href="https://core.telegram.org/bots/api#formatting-options" target="_blank" rel="noreferrer">Правила Telegram</a></div>}
-        <p>Для переходов между экранами добавляется браузерная ссылка. Любой, у кого есть ссылка, сможет открыть соответствующий экран.</p>
+        {project?.browserLinks&&<p>Включена кнопка браузера. Любой, у кого есть ссылка, сможет открыть соответствующий экран.</p>}
         <label className="field">Проект<select value={selected} onChange={e=>{const p=state?.projects.find(x=>x.id===e.target.value);if(p)void selectProject(p);}}>{state?.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
         <label className="field">ID или username канала<input value={channel} onChange={e=>setChannel(e.target.value)} placeholder="@username или -100…"/></label>
         <div className="publish-summary"><Eye size={16}/> {project?.main.blocks.length} блоков · {project?.ephemeral?'с эфемерным сообщением':'без эфемерного сообщения'}</div>

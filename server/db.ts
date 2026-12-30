@@ -32,7 +32,8 @@ export function getProject(key: string): Project | undefined {
     return r ? { id:r.id, blocks:JSON.parse(r.blocks) } : null;
   };
   const sync=db.prepare('SELECT value FROM Settings WHERE key=?').get('autoSync:'+key) as any;
-  return { ...p, autoSync:sync?.value!=='false',main:read('MainPosts')!, ephemeral:read('EphemeralPosts') } as Project;
+  const links=db.prepare('SELECT value FROM Settings WHERE key=?').get('browserLinks:'+key) as any;
+  return { ...p, autoSync:sync?.value!=='false',browserLinks:links?.value==='true',main:read('MainPosts')!, ephemeral:read('EphemeralPosts') } as Project;
 }
 export function listProjects(): Project[] {
   return (db.prepare('SELECT id FROM Projects ORDER BY updatedAt DESC').all() as any[]).map(r=>getProject(r.id)!);
@@ -43,6 +44,7 @@ export function saveProject(p: Project, creating = false): Project {
     if (creating) db.prepare('INSERT INTO Projects VALUES(?,?,?,?,?)').run(p.id,p.name,p.createdAt,p.updatedAt,p.status);
     else db.prepare('UPDATE Projects SET name=?,updatedAt=?,status=? WHERE id=?').run(p.name,p.updatedAt,p.status,p.id);
     db.prepare('INSERT OR REPLACE INTO Settings VALUES(?,?)').run('autoSync:'+p.id,String(p.autoSync!==false));
+    db.prepare('INSERT OR REPLACE INTO Settings VALUES(?,?)').run('browserLinks:'+p.id,String(p.browserLinks===true));
     const write = (table: string, post: Post | null) => {
       db.prepare(`DELETE FROM ${table} WHERE projectId=?`).run(p.id);
       if (post) db.prepare(`INSERT INTO ${table} VALUES(?,?,?)`).run(post.id,p.id,JSON.stringify(post.blocks));
