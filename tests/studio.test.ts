@@ -68,6 +68,9 @@ test('Локальный редактор и приватная цепочка T
     const synced=await request('/sync','POST',{publicationId:publication.id});
     assert.equal(synced.status,200);
     assert(calls.some(c=>c.method==='editMessageText'));
+    const editBody=calls.find(c=>c.method==='editMessageText')!.body;
+    const markup=editBody instanceof FormData?JSON.parse(String(editBody.get('reply_markup'))):editBody.reply_markup;
+    assert.deepEqual(markup,{inline_keyboard:[]});
     assert.equal(publication.messageId,12);
     const send=calls.find(c=>c.method==='sendRichMessage')!;
     assert(send.body instanceof FormData);

@@ -331,20 +331,30 @@ async function rememberMedia(e:Env,refs:string[],message:any){
 }
 async function syncEntry(e:Env,entry:any,origin:string,expected?:string){
   const p=await project(e,entry.project_id);if(!p)fail('Проект не найден');
-  if(expected&&p.updatedAt!==expected)return {done:false,warning:''};
+  if(expected&&p.updatedAt!==expected)return {done:false,warning:'',delivery:undefined};
   const c=await compile(e,p.main,origin,p);
   if(expected){
     const row=await sql(e,'SELECT updated_at FROM projects WHERE id=?',p.id).first<{updated_at:string}>();
-    if(row?.updated_at!==expected)return {done:false,warning:''};
+    if(row?.updated_at!==expected)return {done:false,warning:'',delivery:undefined};
   }
   let warning='';
+  let delivery:{keyboardButtons:number;richButtons:number}|undefined;
   try{
-    const result=await sendRich(e,{chat_id:entry.chat_id,message_id:entry.message_id,rich_message:c.rich_message},c.files,'editMessageText');
+    // Older publications may still have a classic keyboard below the message.
+    // Explicitly remove it when moving buttons into the rich message body.
+    const result=await sendRich(e,{chat_id:entry.chat_id,message_id:entry.message_id,rich_message:c.rich_message,reply_markup:{inline_keyboard:[]}},c.files,'editMessageText');
+    const countRichButtons=(value:any):number=>!value||typeof value!=='object'?0:
+      Array.isArray(value)?value.reduce((n,v)=>n+countRichButtons(v),0):
+      (value.type==='button'?1:0)+Object.values(value).reduce<number>((n,v)=>n+countRichButtons(v),0);
+    if(result&&typeof result==='object')delivery={
+      keyboardButtons:(result.reply_markup?.inline_keyboard||[]).reduce((n:number,row:any[])=>n+row.length,0),
+      richButtons:countRichButtons(result.rich_message)
+    };
     await rememberMedia(e,c.mediaRefs,result);
     warning=emojiDeliveryWarning(c.rich_message,result?.rich_message);
   }catch(error){if(!(error instanceof Error)||!error.message.includes('message is not modified'))throw error;}
   await sql(e,"UPDATE projects SET body=json_set(body,'$.status','published') WHERE id=? AND updated_at=?",p.id,p.updatedAt).run();
-  return {done:true,warning};
+  return {done:true,warning,delivery};
 }
 const pause=(ms:number)=>new Promise<void>(r=>setTimeout(r,ms));
 async function runPublicationSync(e:Env,id:string,version:string,origin:string){
@@ -690,7 +700,7 @@ export default {
           const entry=await sql(e,'SELECT * FROM publications WHERE id=?',String(b.publicationId||'')).first<any>();
           if(!entry)fail('Публикация не найдена');
           const result=await syncEntry(e,entry,origin);
-          return json({ok:true,emojiWarning:result.warning});
+          return json({ok:true,emojiWarning:result.warning,delivery:result.delivery});
         }
         return json({error:'Маршрут не найден'},404);
       }

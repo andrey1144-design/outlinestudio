@@ -157,7 +157,7 @@ export async function syncPublication(publicationId:string){
   const c=compile(p.main);
   await prepareEmoji(c.rich_message);
   let warning='';
-  try{const result=await telegram('editMessageText',{chat_id:entry.chatId,message_id:entry.messageId,rich_message:c.rich_message},c.files);rememberMedia(c.mediaRefs,result);warning=emojiDeliveryWarning(c.rich_message,result?.rich_message);}
+  try{const result=await telegram('editMessageText',{chat_id:entry.chatId,message_id:entry.messageId,rich_message:c.rich_message,reply_markup:{inline_keyboard:[]}},c.files);rememberMedia(c.mediaRefs,result);warning=emojiDeliveryWarning(c.rich_message,result?.rich_message);}
   catch(e){if(!(e instanceof Error)||!e.message.includes('message is not modified'))throw e;}
   db.prepare("UPDATE Projects SET status='published' WHERE id=?").run(p.id);
   return {ok:true,emojiWarning:warning};
