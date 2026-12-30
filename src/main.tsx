@@ -49,16 +49,19 @@ function EmojiIcon({id}:{id:string}){
 }
 function PrivateMedia({src,kind='image',alt=''}:{src:string;kind?:'image'|'video'|'audio'|'document';alt?:string}){
   const [url,setUrl]=useState('');
+  const [requestedSrc,setRequestedSrc]=useState('');
   const ref=useRef<HTMLSpanElement>(null);
   useEffect(()=>{
     let active=true,handle:ReturnType<typeof acquireResource>|undefined,observer:IntersectionObserver|undefined;
     setUrl('');
     if(!initData()||!src.startsWith('/media/')){setUrl(src);return;}
+    if(kind!=='image'&&requestedSrc!==src)return;
     const load=()=>{if(handle)return;handle=acquireResource(src);handle.promise.then(u=>{if(active)setUrl(u);}).catch(()=>{});};
-    if('IntersectionObserver' in window&&ref.current){observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting)){load();observer?.disconnect();}},{rootMargin:'500px'});observer.observe(ref.current);}else load();
+    if(kind==='image'&&'IntersectionObserver' in window&&ref.current){observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting)){load();observer?.disconnect();}},{rootMargin:'500px'});observer.observe(ref.current);}else load();
     return ()=>{active=false;observer?.disconnect();handle?.release();};
-  },[src]);
-  return <span ref={ref} className={'private-media '+(!url?'media-pending':'')}>{!url?null:kind==='image'?<img src={url} alt={alt} loading="lazy" decoding="async"/>:kind==='document'?<a href={url} target="_blank" rel="noreferrer">📄 {alt||'Документ'}</a>:kind==='video'?<video src={url} controls preload="metadata"/>:<audio src={url} controls preload="none"/>}</span>;
+  },[src,kind,requestedSrc]);
+  const onDemand=!!initData()&&src.startsWith('/media/')&&kind!=='image'&&requestedSrc!==src;
+  return <span ref={ref} className={'private-media '+(!url?'media-pending':'')}>{onDemand?<button className="secondary small" onClick={()=>setRequestedSrc(src)}>Загрузить {kind==='video'?'видео':kind==='audio'?'аудио':'документ'}</button>:!url?null:kind==='image'?<img src={url} alt={alt} loading="lazy" decoding="async"/>:kind==='document'?<a href={url} target="_blank" rel="noreferrer">📄 {alt||'Документ'}</a>:kind==='video'?<video src={url} controls preload="metadata"/>:<audio src={url} controls preload="none"/>}</span>;
 }
 const meta:Record<BlockType,{label:string;icon:React.ElementType}> = {
   heading:{label:'Заголовок',icon:Heading},text:{label:'Текст',icon:Type},quote:{label:'Цитата',icon:Quote},
