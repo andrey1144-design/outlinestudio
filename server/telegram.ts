@@ -45,7 +45,7 @@ export function compile(post:Post):{rich_message:{blocks:any[]},files:Map<string
       if(!label) throw new Error('У кнопки нет названия');
       let button:any={text:label};
       if(b.action==='url' && safeUrl(b.url)) button.url=b.url;
-      else if(b.action==='ephemeral'){
+      else if(b.action==='ephemeral'||b.action==='screen'){
         const m=db.prepare('SELECT data,targetId FROM CallbackMappings WHERE buttonId=?').get(b.id) as any;
         if(!m || m.targetId!==b.target) throw new Error('Кнопка не связана с эфемерным сообщением');
         button.callback_data=m.data;
@@ -120,20 +120,29 @@ export async function handleCallback(q:any, api:typeof telegram=telegram) {
   const chatId=String(q.message.chat?.id??'');
   const ephId=q.message.ephemeral_message_id;
   const fromEphemeral=typeof ephId==='number';
-  const origin=fromEphemeral
+  const view=fromEphemeral?db.prepare('SELECT * FROM ViewOrigins WHERE chatId=? AND ephemeralId=? AND userId=?').get(chatId,ephId,q.from.id) as any:null;
+  const origin=view?view.projectId===mapping.projectId:fromEphemeral
     ? db.prepare('SELECT 1 FROM EphemeralOrigins WHERE chatId=? AND ephemeralId=? AND userId=? AND projectId=?').get(chatId,ephId,q.from.id,mapping.projectId)
     : db.prepare('SELECT 1 FROM PublicationHistory WHERE chatId=? AND messageId=? AND projectId=?').get(chatId,q.message.message_id??0,mapping.projectId);
-  const doc=fromEphemeral?project?.ephemeral:project?.main;
-  const button=doc?.blocks.find(b=>b.id===mapping.buttonId && b.type==='button' && b.action==='ephemeral');
-  if(!origin || !button || !project?.ephemeral || project.ephemeral.id!==mapping.targetId || button.target!==mapping.targetId) {await answer('Кнопка недоступна');return;}
+  const doc=fromEphemeral?(view?.document==='main'?project?.main:project?.ephemeral):project?.main;
+  const button=doc?.blocks.find(b=>b.id===mapping.buttonId && b.type==='button' && (b.action==='ephemeral'||b.action==='screen'));
+  const target=button?.action==='screen'?getProject(mapping.targetId):project;
+  const targetDoc=button?.action==='screen'?target?.main:target?.ephemeral;
+  if(!origin || !button || !target || !targetDoc || (button.action==='ephemeral' && targetDoc.id!==mapping.targetId) || button.target!==mapping.targetId) {await answer('Кнопка недоступна');return;}
   await answer();
-  const c=compile(project.ephemeral);
+  const c=compile(targetDoc);
+  const document=button.action==='screen'?'main':'ephemeral';
+  if(fromEphemeral && (view || button.action==='screen')){
+    await api('editEphemeralMessageText',{chat_id:chatId,receiver_user_id:q.from.id,ephemeral_message_id:ephId,rich_message:c.rich_message},c.files);
+    db.prepare('INSERT OR REPLACE INTO ViewOrigins VALUES(?,?,?,?,?)').run(chatId,ephId,q.from.id,target.id,document);
+    return;
+  }
   // Omitting receiver_user_id binds delivery to the user who pressed this query.
   const result=await api('sendRichMessage',{
     rich_message:c.rich_message,
-    ephemeral_message_parameters:{callback_query_id:q.id,...(!fromEphemeral?{replace_callback_query_message:!!button.replace}:{})}
+    ephemeral_message_parameters:{callback_query_id:q.id,...(!fromEphemeral?{replace_callback_query_message:button.action==='screen'||!!button.replace}:{})}
   },c.files);
-  if(result?.ephemeral_message_id) db.prepare('INSERT OR REPLACE INTO EphemeralOrigins VALUES(?,?,?,?)').run(chatId,result.ephemeral_message_id,q.from.id,project.id);
+  if(result?.ephemeral_message_id) db.prepare('INSERT OR REPLACE INTO ViewOrigins VALUES(?,?,?,?,?)').run(chatId,result.ephemeral_message_id,q.from.id,target.id,document);
 }
 export async function processUpdate(update:any) {
   if(!Number.isSafeInteger(update?.update_id)) return;

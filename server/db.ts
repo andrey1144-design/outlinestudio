@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS CallbackMappings(data TEXT PRIMARY KEY, buttonId TEXT
 CREATE TABLE IF NOT EXISTS TelegramConnections(chatId TEXT PRIMARY KEY, title TEXT NOT NULL, checkedAt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS PublicationHistory(id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES Projects(id), chatId TEXT NOT NULL, messageId INTEGER NOT NULL, createdAt TEXT NOT NULL, UNIQUE(chatId,messageId));
 CREATE TABLE IF NOT EXISTS EphemeralOrigins(chatId TEXT NOT NULL, ephemeralId INTEGER NOT NULL, userId INTEGER NOT NULL, projectId TEXT NOT NULL, PRIMARY KEY(chatId,ephemeralId,userId));
+CREATE TABLE IF NOT EXISTS ViewOrigins(chatId TEXT NOT NULL, ephemeralId INTEGER NOT NULL, userId INTEGER NOT NULL, projectId TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(chatId,ephemeralId,userId));
 CREATE TABLE IF NOT EXISTS Updates(id INTEGER PRIMARY KEY, state TEXT NOT NULL, updatedAt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS Settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `);
@@ -49,7 +50,7 @@ export function saveProject(p: Project, creating = false): Project {
     for (const doc of [p.main,p.ephemeral]) if (doc) for (const b of doc.blocks) if (b.type==='button') {
       active.add(b.id);
       db.prepare('INSERT INTO Buttons VALUES(?,?,?,?)').run(b.id,p.id,doc.id,JSON.stringify(b));
-      if (b.action==='ephemeral' && p.ephemeral && b.target===p.ephemeral.id) {
+      if ((b.action==='ephemeral' && p.ephemeral && b.target===p.ephemeral.id) || (b.action==='screen' && b.target && b.target!==p.id && getProject(b.target))) {
         db.prepare('INSERT INTO CallbackMappings(data,buttonId,projectId,targetId) VALUES(?,?,?,?) ON CONFLICT(buttonId) DO UPDATE SET targetId=excluded.targetId').run('rp:'+randomBytes(16).toString('hex'),b.id,p.id,b.target);
       } else db.prepare('DELETE FROM CallbackMappings WHERE buttonId=? AND projectId=?').run(b.id,p.id);
     }

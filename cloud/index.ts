@@ -47,6 +47,28 @@ async function authorized(req:Request,e:Env){
   if(!auth.startsWith('Basic '))return false;
   try {return await equal(atob(auth.slice(6)), 'studio:'+e.STUDIO_PASSWORD);}catch{return false;}
 }
+async function telegramUser(req:Request,e:Env):Promise<string|null>{
+  const raw=req.headers.get('X-Telegram-Init-Data');
+  if(!raw||!e.TELEGRAM_BOT_TOKEN||raw.length>16384)return null;
+  const data=new URLSearchParams(raw),hash=data.get('hash');
+  if(!hash||!/^[a-f0-9]{64}$/i.test(hash))return null;
+  const date=Number(data.get('auth_date')),seconds=Date.now()/1000;
+  if(!Number.isFinite(date)||date>seconds+30||seconds-date>86400)return null;
+  data.delete('hash');
+  const check=[...data.entries()].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>k+'='+v).join('\n');
+  const enc=new TextEncoder();
+  const hmac=async(key:BufferSource,msg:string)=>{
+    const k=await crypto.subtle.importKey('raw',key,{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    return crypto.subtle.sign('HMAC',k,enc.encode(msg));
+  };
+  const key=await hmac(enc.encode('WebAppData'),e.TELEGRAM_BOT_TOKEN);
+  const sig=Array.from(new Uint8Array(await hmac(key,check)),b=>b.toString(16).padStart(2,'0')).join('');
+  if(!await equal(sig,hash.toLowerCase()))return null;
+  try {const id=JSON.parse(data.get('user')||'{}').id;return Number.isSafeInteger(id)?String(id):null;}catch{return null;}
+}
+async function miniOwner(e:Env){
+  return (await sql(e,"SELECT value FROM miniapp_settings WHERE key='owner'").first<{value:string}>())?.value;
+}
 async function tg(e:Env,method:string,body:Record<string,unknown>|FormData):Promise<any>{
   const token=e.TELEGRAM_BOT_TOKEN;
   if(!token)fail('Токен Telegram не настроен');
@@ -82,10 +104,10 @@ function validate(p:any,original:Project):Project {
       }
       if(b.type==='button'){
         clean.label=str(b.label,64);
-        if(!['url','ephemeral'].includes(b.action))fail('Некорректная кнопка');
+        if(!['url','ephemeral','screen'].includes(b.action))fail('Некорректная кнопка');
         clean.action=b.action;
         if(b.action==='url'){clean.url=str(b.url,2048);if(clean.url&&!safeUrl(clean.url))fail('Некорректная ссылка');}
-        else {clean.target=str(b.target,36);if(clean.target&&clean.target!==p.ephemeral?.id)fail('Документ не найден');clean.replace=!!b.replace;}
+        else {clean.target=str(b.target,36);if(b.action==='ephemeral'&&clean.target&&clean.target!==p.ephemeral?.id)fail('Документ не найден');clean.replace=!!b.replace;}
       }
       return clean;
     });
@@ -105,6 +127,10 @@ async function save(e:Env,p:Project,create=false){
   for(const doc of [p.main,p.ephemeral]) if(doc)for(const b of doc.blocks)
     if(b.type==='button'&&b.action==='ephemeral'&&p.ephemeral&&b.target===p.ephemeral.id)
       statements.push(sql(e,'INSERT INTO callbacks(data,project_id,button_id,target_id) VALUES(?,?,?,?)','rp:'+b.id.replaceAll('-',''),p.id,b.id,b.target));
+    else if(b.type==='button'&&b.action==='screen'&&b.target) {
+      if(b.target===p.id || !await project(e,b.target))fail('Выбранный экран не найден');
+      statements.push(sql(e,'INSERT INTO callbacks(data,project_id,button_id,target_id) VALUES(?,?,?,?)','rp:'+b.id.replaceAll('-',''),p.id,b.id,b.target));
+    }
   await e.DB.batch(statements);return p;
 }
 function fresh(name:string):Project {
@@ -136,7 +162,7 @@ async function compile(e:Env,post:Post,origin:string){
       if(!b.label?.trim())fail('Укажите название кнопки');
       const button:any={text:b.label.trim()};
       if(b.action==='url'&&safeUrl(b.url))button.url=b.url;
-      else if(b.action==='ephemeral'){
+      else if(b.action==='ephemeral'||b.action==='screen'){
         const m=await sql(e,'SELECT data FROM callbacks WHERE project_id IN (SELECT id FROM projects) AND button_id=? AND target_id=?',b.id,b.target||'').first<{data:string}>();
         if(!m)fail('Кнопка не связана с документом');button.callback_data=m.data;
       }else fail('Некорректная ссылка кнопки');
@@ -172,13 +198,13 @@ async function compile(e:Env,post:Post,origin:string){
   flush();if(!blocks.length)fail('Сообщение пустое');
   return {rich_message:{blocks},files};
 }
-async function sendRich(e:Env,payload:Record<string,unknown>,files:Map<string,Blob>){
-  if(!files.size)return tg(e,'sendRichMessage',payload);
+async function sendRich(e:Env,payload:Record<string,unknown>,files:Map<string,Blob>,method='sendRichMessage'){
+  if(!files.size)return tg(e,method,payload);
   const form=new FormData();
   for(const [k,v] of Object.entries(payload))form.set(k,typeof v==='string'?v:JSON.stringify(v));
   const extensions:Record<string,string>={'image/png':'png','image/jpeg':'jpg','image/webp':'webp','video/mp4':'mp4','video/webm':'webm','audio/mpeg':'mp3','audio/mp4':'m4a','audio/ogg':'ogg'};
   for(const [k,blob] of files)form.set(k,blob,k+'.'+(extensions[blob.type]||'bin'));
-  return tg(e,'sendRichMessage',form);
+  return tg(e,method,form);
 }
 async function channel(e:Env,chatId:string){
   if(!/^(?:@[a-zA-Z0-9_]{5,32}|-\d+)$/.test(chatId))fail('Укажите @username или ID канала');
@@ -197,16 +223,28 @@ async function callback(e:Env,q:any,origin:string){
   if(!m){await answer('Кнопка устарела');return;}
   const p=await project(e,m.project_id), chat=String(q.message.chat?.id||'');
   const ephemeral=typeof q.message.ephemeral_message_id==='number';
+  const view=ephemeral?await sql(e,'SELECT * FROM view_origins WHERE chat_id=? AND ephemeral_id=? AND user_id=?',chat,q.message.ephemeral_message_id,q.from.id).first<any>():null;
   const valid=ephemeral
     ?await sql(e,'SELECT 1 FROM origins WHERE chat_id=? AND ephemeral_id=? AND user_id=? AND project_id=?',chat,q.message.ephemeral_message_id,q.from.id,m.project_id).first()
     :await sql(e,'SELECT 1 FROM publications WHERE chat_id=? AND message_id=? AND project_id=?',chat,q.message.message_id||0,m.project_id).first();
-  const b=(ephemeral?p?.ephemeral:p?.main)?.blocks.find(b=>b.id===m.button_id&&b.type==='button'&&b.action==='ephemeral');
-  if(!valid||!b||!p?.ephemeral||p.ephemeral.id!==m.target_id||b.target!==m.target_id){await answer('Кнопка недоступна');return;}
+  const validView=view?view.project_id===m.project_id:!!valid;
+  const doc=ephemeral?(view?.document==='main'?p?.main:p?.ephemeral):p?.main;
+  const b=doc?.blocks.find(b=>b.id===m.button_id&&b.type==='button'&&(b.action==='ephemeral'||b.action==='screen'));
+  if(!validView||!b||!p||b.target!==m.target_id){await answer('Кнопка недоступна');return;}
+  const target=b.action==='screen'?await project(e,m.target_id):p;
+  const targetDoc=b.action==='screen'?target?.main:target?.ephemeral;
+  if(!target||!targetDoc||(b.action==='ephemeral'&&targetDoc.id!==m.target_id)){await answer('Экран недоступен');return;}
   await answer();
-  const c=await compile(e,p.ephemeral,origin);
-  const result=await sendRich(e,{rich_message:c.rich_message,ephemeral_message_parameters:{callback_query_id:q.id,...(!ephemeral?{replace_callback_query_message:!!b.replace}:{})}},c.files);
+  const c=await compile(e,targetDoc,origin);
+  const document=b.action==='screen'?'main':'ephemeral';
+  if(ephemeral && (view || b.action==='screen')){
+    await sendRich(e,{chat_id:chat,receiver_user_id:q.from.id,ephemeral_message_id:q.message.ephemeral_message_id,rich_message:c.rich_message},c.files,'editEphemeralMessageText');
+    await sql(e,'INSERT OR REPLACE INTO view_origins VALUES(?,?,?,?,?)',chat,q.message.ephemeral_message_id,q.from.id,target.id,document).run();
+    return;
+  }
+  const result=await sendRich(e,{rich_message:c.rich_message,ephemeral_message_parameters:{callback_query_id:q.id,...(!ephemeral?{replace_callback_query_message:b.action==='screen'||!!b.replace}:{})}},c.files);
   if(typeof result?.ephemeral_message_id==='number')
-    await sql(e,'INSERT OR REPLACE INTO origins VALUES(?,?,?,?)',chat,result.ephemeral_message_id,q.from.id,p.id).run();
+    await sql(e,'INSERT OR REPLACE INTO view_origins VALUES(?,?,?,?,?)',chat,result.ephemeral_message_id,q.from.id,target.id,document).run();
 }
 function fileKind(bytes:Uint8Array):{ext:string;mime:string}|null {
   const s=(a:number,b:number)=>String.fromCharCode(...bytes.slice(a,b));
@@ -236,8 +274,32 @@ export default {
         }catch{await sql(e,"UPDATE updates SET state='failed' WHERE id=?",update.update_id).run();}
         return json({ok:true});
       }
+      if(path==='/api/miniapp/claim'&&req.method==='POST'){
+        if(req.headers.get('Origin')!==origin||req.headers.get('X-Studio-Request')!=='1')return json({error:'Forbidden'},403);
+        const user=await telegramUser(req,e);
+        if(!user||!e.STUDIO_PASSWORD)return json({error:'Откройте студию в Telegram'},403);
+        const ip=req.headers.get('CF-Connecting-IP')||'local';
+        const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(ip))),x=>x.toString(16).padStart(2,'0')).join('');
+        const key='attempt:'+digest,minute=Math.floor(Date.now()/60000);
+        const attempt=await sql(e,'INSERT INTO miniapp_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=CASE WHEN value LIKE ? THEN substr(value,1,instr(value,\':\')) || (CAST(substr(value,instr(value,\':\')+1) AS INTEGER)+1) ELSE excluded.value END RETURNING value',key,minute+':1',minute+':%').first<{value:string}>();
+        if(Number(attempt?.value.split(':')[1])>5)return json({error:'Повторите через минуту'},429);
+        const body=await req.json() as any;
+        if(typeof body.password!=='string'||!await equal(body.password,e.STUDIO_PASSWORD))return json({error:'Неверный пароль'},403);
+        await sql(e,"INSERT OR REPLACE INTO miniapp_settings VALUES('owner',?)",user).run();
+        return json({ok:true});
+      }
+      // The application shell contains no private data and must load before Telegram initData is available.
+      if(req.method==='GET' && (path==='/'||path==='/index.html'||path.startsWith('/assets/')||path==='/cover.png'))
+        return e.ASSETS.fetch(req);
       if(!e.STUDIO_PASSWORD||e.STUDIO_PASSWORD.length<16)return json({error:'Настройте STUDIO_PASSWORD на сервере'},503);
-      if(!await authorized(req,e))return new Response('Вход в Rich Post Studio',{status:401,headers:{'WWW-Authenticate':'Basic realm="Rich Post Studio", charset="UTF-8"','Cache-Control':'no-store'}});
+      const basic=await authorized(req,e);
+      if(!basic){
+        const user=await telegramUser(req,e);
+        if(!user||user!==await miniOwner(e)){
+          if(req.headers.get('X-Telegram-Init-Data'))return json({error:'Привяжите Telegram с помощью пароля студии'},403);
+          return new Response('Вход в Rich Post Studio',{status:401,headers:{'WWW-Authenticate':'Basic realm="Rich Post Studio", charset="UTF-8"','Cache-Control':'no-store'}});
+        }
+      }
       if(path.startsWith('/api/')){
         if(path!=='/api/media' && Number(req.headers.get('Content-Length')||0)>2*1024*1024)return json({error:'Запрос слишком большой'},413);
         if(!['GET','HEAD'].includes(req.method) && (req.headers.get('X-Studio-Request')!=='1'||req.headers.get('Origin')!==origin))
@@ -278,6 +340,10 @@ export default {
         if(path==='/api/telegram/webhook'&&req.method==='POST'){
           if(!e.TELEGRAM_WEBHOOK_SECRET)fail('Webhook secret не настроен');
           await tg(e,'setWebhook',{url:origin+'/telegram/webhook',secret_token:e.TELEGRAM_WEBHOOK_SECRET,allowed_updates:['callback_query']});
+          return json({ok:true});
+        }
+        if(path==='/api/telegram/miniapp'&&req.method==='POST'){
+          await tg(e,'setChatMenuButton',{menu_button:{type:'web_app',text:'Студия',web_app:{url:origin+'/'}}});
           return json({ok:true});
         }
         if(path==='/api/publish'&&req.method==='POST'){

@@ -6,7 +6,7 @@ export interface Block {
   src?: string;
   caption?: string;
   label?: string;
-  action?: 'url' | 'ephemeral';
+  action?: 'url' | 'ephemeral' | 'screen';
   url?: string;
   target?: string;
   replace?: boolean;

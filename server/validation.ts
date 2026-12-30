@@ -49,14 +49,15 @@ export function validateContent(input:any, original:Project):Project {
       }
       if(b.type==='button'){
         clean.label=str(b.label??'',64,'кнопка');
-        if(!['url','ephemeral'].includes(b.action)) throw new Error('Некорректный тип кнопки');
+        if(!['url','ephemeral','screen'].includes(b.action)) throw new Error('Некорректный тип кнопки');
         clean.action=b.action;
         if(b.action==='url') {
           clean.url=str(b.url??'',2048,'ссылка');
           if(clean.url && !safeUrl(clean.url)) throw new Error('Ссылка должна начинаться с http:// или https://');
         } else {
           clean.target=str(b.target??'',36,'цель');
-          if(clean.target && clean.target!==input.ephemeral?.id) throw new Error('Эфемерный документ не найден');
+          if(b.action==='ephemeral' && clean.target && clean.target!==input.ephemeral?.id) throw new Error('Эфемерный документ не найден');
+          if(b.action==='screen' && clean.target && (clean.target===original.id || !db.prepare('SELECT id FROM Projects WHERE id=?').get(clean.target))) throw new Error('Экран не найден');
           clean.replace=!!b.replace;
         }
       }
