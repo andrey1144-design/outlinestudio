@@ -4,9 +4,6 @@
   "compatibility_date": "2026-12-01",
   "assets": { "directory": "./dist", "binding": "ASSETS", "run_worker_first": true },
   "d1_databases": [
-    { "binding": "DB", "database_name": "rich-post-studio", "database_id": "REPLACE_WITH_D1_DATABASE_ID", "migrations_dir": "cloud/migrations" }
-  ],
-  "r2_buckets": [
-    { "binding": "MEDIA", "bucket_name": "rich-post-studio-media" }
+    { "binding": "DB", "database_name": "rich-post-studio", "database_id": "127a12f1-fca9-4b08-980a-94caf2931c3f", "migrations_dir": "cloud/migrations" }
   ]
 }

@@ -8,12 +8,8 @@ interface Statement {
   run():Promise<unknown>;
 }
 interface Database { prepare(sql:string):Statement; batch(stmts:Statement[]):Promise<unknown>; }
-interface Bucket {
-  put(key:string,value:ArrayBuffer,options?:unknown):Promise<unknown>;
-  get(key:string):Promise<{body:ReadableStream;arrayBuffer():Promise<ArrayBuffer>}|null>;
-}
 interface Env {
-  DB:Database; MEDIA:Bucket; ASSETS:{fetch(request:Request):Promise<Response>};
+  DB:Database; ASSETS:{fetch(request:Request):Promise<Response>};
   STUDIO_PASSWORD:string; TELEGRAM_BOT_TOKEN?:string; TELEGRAM_WEBHOOK_SECRET?:string;
 }
 const json=(value:unknown,status=200)=>Response.json(value,{status,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
@@ -21,6 +17,23 @@ const uid=()=>crypto.randomUUID();
 const now=()=>new Date().toISOString();
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sql=(e:Env,s:string,...args:unknown[])=>e.DB.prepare(s).bind(...args);
+function encode(bytes:Uint8Array):string {
+  let s='';
+  for(let i=0;i<bytes.length;i+=8192)s+=String.fromCharCode(...bytes.subarray(i,i+8192));
+  return btoa(s);
+}
+async function mediaBlob(e:Env,key:string):Promise<Blob|null>{
+  const info=await sql(e,'SELECT mime FROM media WHERE key=?',key).first<{mime:string}>();
+  if(!info)return null;
+  const rows=await sql(e,'SELECT data FROM media_chunks WHERE key=? ORDER BY part',key).all<{data:string}>();
+  if(!rows.results.length)return null;
+  const chunks=rows.results.map(r=>{
+    const raw=atob(r.data),bytes=new Uint8Array(raw.length);
+    for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+    return bytes;
+  });
+  return new Blob(chunks,{type:info.mime});
+}
 function fail(message:string):never {throw new Error(message);}
 async function equal(a:string,b:string) {
   const enc=new TextEncoder();
@@ -146,10 +159,9 @@ async function compile(e:Env,post:Post,origin:string){
         if(key==='cover.png'){
           const r=await e.ASSETS.fetch(new Request(origin+'/cover.png'));if(!r.ok)fail('Обложка не найдена');blob=await r.blob();
         }else{
-          const obj=await e.MEDIA.get(key);if(!obj)fail('Файл не найден');
-          const info=await sql(e,'SELECT mime FROM media WHERE key=?',key).first<{mime:string}>();
-          const prefix=b.type==='image'?'image/':b.type+'/';if(!info?.mime.startsWith(prefix))fail('Неверный тип файла');
-          blob=new Blob([await obj.arrayBuffer()],{type:info.mime});
+          const obj=await mediaBlob(e,key);if(!obj)fail('Файл не найден');
+          const prefix=b.type==='image'?'image/':b.type+'/';if(!obj.type.startsWith(prefix))fail('Неверный тип файла');
+          blob=obj;
         }
         const name='file'+files.size;files.set(name,blob);media='attach://'+name;
       }else if(!safeUrl(media))fail('Некорректный URL медиа');
@@ -253,8 +265,11 @@ export default {
           if(!kind)fail('Неподдерживаемый тип файла');
           if(kind.mime.startsWith('image/')&&file.size>10*1024*1024)fail('Изображение превышает 10 МБ');
           const key=uid()+'.'+kind.ext;
-          await e.MEDIA.put(key,bytes,{httpMetadata:{contentType:kind.mime}});
-          await sql(e,'INSERT INTO media VALUES(?,?,?)',key,kind.mime,file.size).run();
+          const statements=[sql(e,'INSERT INTO media VALUES(?,?,?)',key,kind.mime,file.size)];
+          const raw=new Uint8Array(bytes),size=512*1024;
+          for(let offset=0,part=0;offset<raw.length;offset+=size,part++)
+            statements.push(sql(e,'INSERT INTO media_chunks VALUES(?,?,?)',key,part,encode(raw.subarray(offset,offset+size))));
+          await e.DB.batch(statements);
           return json({src:'/media/'+key,mime:kind.mime},201);
         }
         if(path==='/api/telegram/check'&&req.method==='POST'){
@@ -279,8 +294,8 @@ export default {
         const key=path.slice(7);
         if(key==='cover.png')return e.ASSETS.fetch(new Request(origin+'/cover.png'));
         if(!/^[0-9a-f-]{36}\.(png|jpg|webp|mp4|mp3|m4a|ogg|webm)$/i.test(key))return new Response(null,{status:404});
-        const info=await sql(e,'SELECT mime FROM media WHERE key=?',key).first<{mime:string}>(),obj=info?await e.MEDIA.get(key):null;
-        return obj?new Response(obj.body,{headers:{'Content-Type':info!.mime,'Cache-Control':'private, max-age=300','X-Content-Type-Options':'nosniff'}}):new Response(null,{status:404});
+        const obj=await mediaBlob(e,key);
+        return obj?new Response(obj,{headers:{'Content-Type':obj.type,'Cache-Control':'private, max-age=300','X-Content-Type-Options':'nosniff'}}):new Response(null,{status:404});
       }
       return e.ASSETS.fetch(req);
     }catch(error){return json({error:error instanceof Error?error.message:'Ошибка сервера'},400);}
