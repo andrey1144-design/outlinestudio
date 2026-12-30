@@ -1,9 +1,10 @@
 import React, { useDeferredValue, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Layers3, LayoutGrid, PenLine, History, Settings2, Plus, ChevronRight, ChevronDown, Send, Eye, FileText, LockKeyhole, Check, Cloud, CircleHelp, MoreHorizontal, GripVertical, Heading, Type, Quote, List, Code2, Minus, Image as ImageIcon, Video, AudioLines, MousePointer2, Bold, Italic, Underline, Strikethrough, Link2, ArrowUp, ArrowDown, Trash2, Upload, ExternalLink, ShieldCheck, X, Menu, AlertCircle, Smartphone, Search, Bot, ChevronLeft, MoreVertical, ArrowUpDown, Paperclip, Smile, AlignLeft, Undo2, Redo2, Table2 } from 'lucide-react';
+import { Layers3, LayoutGrid, PenLine, History, Settings2, Plus, ChevronRight, ChevronDown, Send, Eye, FileText, LockKeyhole, Check, Cloud, CircleHelp, MoreHorizontal, GripVertical, Heading, Type, Quote, List, Code2, Minus, Image as ImageIcon, Video, AudioLines, MousePointer2, Bold, Italic, Underline, Strikethrough, Link2, ArrowUp, ArrowDown, Trash2, Upload, ExternalLink, ShieldCheck, X, Menu, AlertCircle, Smartphone, Search, Bot, ChevronLeft, MoreVertical, ArrowUpDown, Paperclip, Smile, AlignLeft, Undo2, Redo2, Table2, Sigma } from 'lucide-react';
 import type { Block, BlockType, Project, Publication } from '../shared/model.js';
 import { textTypes, mediaTypes, galleryTypes } from '../shared/model.js';
-import { EmojiKeyboard } from './EmojiKeyboard.js';
+import { EmojiKeyboard, type EmojiChoice } from './EmojiKeyboard.js';
+import { GalleryEditor } from './GalleryEditor.js';
 import './style.css';
 import './composer.css';
 
@@ -15,12 +16,20 @@ const telegramApp=()=> (window as any).Telegram?.WebApp;
 const initData=()=>String(telegramApp()?.initData||new URLSearchParams(location.hash.slice(1)).get('tgWebAppData')||'');
 type Resource={promise:Promise<string>;url?:string;users:number};
 const resources=new Map<string,Resource>();
+let resourceLoads=0;
+const resourceWaiters:(()=>void)[]=[];
+async function fetchResource(src:string){
+  if(resourceLoads>=6)await new Promise<void>(resolve=>resourceWaiters.push(resolve));
+  else resourceLoads++;
+  try{return await fetch(src,{headers:initData()?{'X-Telegram-Init-Data':initData()}:{}});}
+  finally{const next=resourceWaiters.shift();if(next)next();else resourceLoads--;}
+}
 function acquireResource(src:string){
   const key=initData()+'|'+src;
   let entry=resources.get(key);
   if(!entry){
     const item:Resource={users:0,promise:Promise.resolve('')};
-    item.promise=fetch(src,{headers:initData()?{'X-Telegram-Init-Data':initData()}:{}}).then(r=>{if(!r.ok)throw Error('Медиа недоступно');return r.blob();}).then(blob=>item.url=URL.createObjectURL(blob)).catch(e=>{resources.delete(key);throw e;});
+    item.promise=fetchResource(src).then(r=>{if(!r.ok)throw Error('Медиа недоступно');return r.blob();}).then(blob=>item.url=URL.createObjectURL(blob)).catch(e=>{resources.delete(key);throw e;});
     resources.set(key,item);entry=item;
   }
   entry.users++;
@@ -32,22 +41,58 @@ function acquireResource(src:string){
 function decorateEmoji(root:HTMLElement,shareToken?:string){
   let active=true;
   const handles:ReturnType<typeof acquireResource>[]=[];
-  for(const node of root.querySelectorAll<HTMLElement>('[data-emoji-id]')){
-    const id=node.dataset.emojiId||'';if(!/^\d{1,20}$/.test(id))continue;
-    const h=acquireResource(shareToken?'/shared-emoji/'+shareToken+'/'+id:'/api/emoji/'+id);handles.push(h);
-    h.promise.then(url=>{if(active&&node.isConnected){node.style.backgroundImage='url("'+url+'")';node.classList.add('emoji-image');}}).catch(()=>{});
+  const cleanups:(()=>void)[]=[];
+  const observer=typeof IntersectionObserver!=='undefined'?new IntersectionObserver(entries=>{
+    for(const entry of entries)if(entry.isIntersecting){observer?.unobserve(entry.target);load(entry.target as HTMLElement);}
+  },{rootMargin:'150px'}):undefined;
+  function load(node:HTMLElement){
+    const id=node.dataset.emojiId||'';if(!/^\d{1,20}$/.test(id))return;
+    const path=shareToken?'/shared-emoji/'+shareToken+'/'+id:'/api/emoji/'+id;
+    const showImage=(url:string)=>{if(active&&node.isConnected){node.style.backgroundImage='url("'+url+'")';node.classList.add('emoji-image');}};
+    const asset=acquireResource(path+'?animated=1');handles.push(asset);
+    asset.promise.then(async assetUrl=>{
+        if(!active||!node.isConnected)return;
+        const blob=await (await fetch(assetUrl)).blob();
+        if(!active||!node.isConnected)return;
+        if(blob.type.startsWith('image/')){showImage(assetUrl);return;}
+        node.classList.add('emoji-image');
+        const layer=document.createElement('span');layer.className='emoji-render';layer.contentEditable='false';layer.setAttribute('aria-hidden','true');
+        if(blob.type==='video/webm'){
+          const video=document.createElement('video');video.src=assetUrl;video.muted=true;video.loop=true;video.autoplay=true;video.playsInline=true;layer.append(video);node.append(layer);
+          cleanups.push(()=>layer.remove());
+        }else if(blob.type==='application/x-tgsticker'&&typeof DecompressionStream!=='undefined'){
+          const data=await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).json();
+          const {default:player}=await import('lottie-web/build/player/lottie_light');
+          if(!active||!node.isConnected)return;
+          node.append(layer);
+          const animation=player.loadAnimation({container:layer,renderer:'svg',loop:true,autoplay:true,animationData:data,rendererSettings:{preserveAspectRatio:'xMidYMid meet'}});
+          cleanups.push(()=>{animation.destroy();layer.remove();});
+        }else{
+          node.classList.remove('emoji-image');
+          const thumb=acquireResource(path);handles.push(thumb);showImage(await thumb.promise);
+        }
+    }).catch(()=>{
+      if(!active)return;
+      node.classList.remove('emoji-image');
+      const thumb=acquireResource(path);handles.push(thumb);
+      thumb.promise.then(showImage).catch(()=>{if(active)node.classList.add('emoji-unavailable');});
+    });
   }
-  return ()=>{active=false;handles.forEach(h=>h.release());};
+  for(const node of root.querySelectorAll<HTMLElement>('[data-emoji-id]')){
+    if(observer)observer.observe(node);else load(node);
+    cleanups.push(()=>{node.querySelector('.emoji-render')?.remove();node.style.backgroundImage='';node.classList.remove('emoji-image','emoji-unavailable');});
+  }
+  return ()=>{active=false;observer?.disconnect();cleanups.forEach(f=>f());handles.forEach(h=>h.release());};
 }
 function Formatted({html,className,shareToken}:{html:string;className?:string;shareToken?:string}){
   const ref=useRef<HTMLDivElement>(null);
   useEffect(()=>ref.current?decorateEmoji(ref.current,shareToken):undefined,[html,shareToken]);
   return <div ref={ref} className={className} dangerouslySetInnerHTML={{__html:cleanHtml(html)}}/>;
 }
-function EmojiIcon({id,shareToken}:{id:string;shareToken?:string}){
+function EmojiIcon({id,shareToken,alt='🙂'}:{id:string;shareToken?:string;alt?:string}){
   const ref=useRef<HTMLSpanElement>(null);
   useEffect(()=>ref.current?decorateEmoji(ref.current,shareToken):undefined,[id,shareToken]);
-  return /^\d{1,20}$/.test(id)?<span ref={ref}><span data-emoji-id={id}>🙂</span></span>:null;
+  return /^\d{1,20}$/.test(id)?<span ref={ref}><span data-emoji-id={id}>{alt}</span></span>:null;
 }
 function PrivateMedia({src,kind='image',alt=''}:{src:string;kind?:'image'|'video'|'audio'|'document';alt?:string}){
   const [url,setUrl]=useState('');
@@ -87,6 +132,12 @@ function cleanHtml(html:string):string {
   const allowed=new Set(['B','STRONG','I','EM','U','S','STRIKE','DEL','CODE','BR','A','DIV','P','SPAN','MARK','SUB','SUP']);
   const visit=(node:Element)=>{
     for(const child of [...node.children]){
+      const customId=child.getAttribute('data-emoji-id');
+      if(customId&&/^\d{1,20}$/.test(customId)){
+        const copy=child.textContent?.slice(0,32)||'🙂';
+        const span=doc.createElement('span');span.dataset.emojiId=customId;span.contentEditable='false';span.textContent=copy;
+        child.replaceWith(span);continue;
+      }
       visit(child);
       if(!allowed.has(child.tagName)){child.replaceWith(...child.childNodes);continue;}
       const href=child.getAttribute('href');
@@ -104,6 +155,18 @@ function cleanHtml(html:string):string {
   };
   visit(doc.body); return doc.body.innerHTML;
 }
+function pastedRichHtml(html:string):string|null{
+  if(!html)return null;
+  const doc=new DOMParser().parseFromString(html,'text/html');
+  let found=false;
+  for(const el of [...doc.body.querySelectorAll('tg-emoji,[data-emoji-id],[data-document-id],img[src^="tg://emoji"],a[href^="tg://emoji"]')]){
+    const link=el.getAttribute('src')||el.getAttribute('href')||'';
+    const id=el.getAttribute('emoji-id')||el.getAttribute('document_id')||el.getAttribute('data-emoji-id')||el.getAttribute('data-document-id')||link.match(/[?&]id=(\d{1,20})/)?.[1];
+    if(!id||!/^\d{1,20}$/.test(id))continue;
+    const span=doc.createElement('span');span.dataset.emojiId=id;span.textContent=el.getAttribute('alt')||el.textContent||'🙂';el.replaceWith(span);found=true;
+  }
+  return found?cleanHtml(doc.body.innerHTML):null;
+}
 function RichText({block,onChange,onFocus,activeRef}:{block:Block;onChange:(html:string)=>void;onFocus:()=>void;activeRef:React.MutableRefObject<HTMLDivElement|null>}){
   const ref=useRef<HTMLDivElement>(null);
   const cleanup=useRef<()=>void>(()=>{});
@@ -118,7 +181,7 @@ function RichText({block,onChange,onFocus,activeRef}:{block:Block;onChange:(html
   return <div ref={ref} className={'editable '+(block.type==='heading'?'editable-heading':'')+(block.type==='code'?' editable-code':'')}
     contentEditable suppressContentEditableWarning role="textbox" aria-label={meta[block.type].label}
     onFocus={()=>{activeRef.current=ref.current;onFocus();}}
-    onPaste={e=>{e.preventDefault();document.execCommand('insertText',false,e.clipboardData.getData('text/plain'));}}
+    onPaste={e=>{e.preventDefault();const rich=pastedRichHtml(e.clipboardData.getData('text/html'));if(rich)document.execCommand('insertHTML',false,rich);else document.execCommand('insertText',false,e.clipboardData.getData('text/plain'));}}
     onInput={()=>{onChange(cleanHtml(ref.current?.innerHTML||''));refresh();}}/>;
 }
 function App(){
@@ -312,21 +375,32 @@ function App(){
     to.push(p);h.time=0;activeRef.current?.blur();selection.current=null;update(next,false);
   }
   function insertEmoji(emoji:string,id?:string){
+    insertEmojiRows([[{emoji,id}]]);
+  }
+  function insertEmojiRows(rows:(EmojiChoice|null)[][]){
+    const fragment=document.createDocumentFragment();
+    rows.forEach((row,i)=>{
+      if(i)fragment.append(document.createElement('br'));
+      row.forEach(choice=>{
+        if(!choice){fragment.append(document.createTextNode('　'));return;}
+        if(choice.id&&/^\d{1,20}$/.test(choice.id)){
+          const span=document.createElement('span');span.dataset.emojiId=choice.id;span.contentEditable='false';span.textContent=choice.emoji;fragment.append(span);
+        }else fragment.append(document.createTextNode(choice.emoji));
+      });
+    });
     let el=activeRef.current;
     if(!el?.isConnected)el=[...document.querySelectorAll<HTMLDivElement>('.editable')].at(-1)||null;
     if(!el){
       const p=latest.current;if(!p?.[doc])return;
-      const node=document.createElement('span');node.dataset.emojiId=id||'';node.textContent=emoji;
-      const html=id?node.outerHTML:node.textContent||'';
+      const wrapper=document.createElement('div');wrapper.append(fragment);const html=wrapper.innerHTML;
       update({...p,[doc]:{...p[doc]!,blocks:[...p[doc]!.blocks,{id:uid(),type:'text',html}]}});
       return;
     }
     const range=selection.current&&el.contains(selection.current.commonAncestorContainer)?selection.current.cloneRange():document.createRange();
     if(!selection.current||!el.contains(range.commonAncestorContainer)){range.selectNodeContents(el);range.collapse(false);}
     range.deleteContents();
-    let node:Node=document.createTextNode(emoji);
-    if(id){const span=document.createElement('span');span.dataset.emojiId=id;span.contentEditable='false';span.textContent=emoji;node=span;}
-    range.insertNode(node);range.setStartAfter(node);range.collapse(true);
+    const last=fragment.lastChild;if(!last)return;
+    range.insertNode(fragment);range.setStartAfter(last);range.collapse(true);
     activeRef.current=el;selection.current=range.cloneRange();
     if(document.activeElement===el){const s=window.getSelection();s?.removeAllRanges();s?.addRange(range);}
     el.dispatchEvent(new Event('input',{bubbles:true}));
@@ -397,13 +471,13 @@ function App(){
     try {const r=await api('/media','POST',form);changeBlock(b.id,{src:r.src});notify('Файл загружен');}
     catch(e){notify((e as Error).message);}
   }
-  async function uploadGallery(b:Block,file?:File){
-    if(!file)return;
-    const form=new FormData();form.append('file',file);
+  async function uploadGallery(b:Block,files:File[]){
+    const projectId=latest.current?.id,documentId=latest.current?.[doc]?.id;
     try{
-      const r=await api('/media','POST',form);
+      const uploaded:string[]=[];
+      for(const file of files){const form=new FormData();form.append('file',file);const r=await api('/media','POST',form);uploaded.push(r.src);}
       const p=latest.current,block=p?.[doc]?.blocks.find(x=>x.id===b.id);
-      if(block)changeBlock(b.id,{sources:[...(block.sources||[]).filter(Boolean),r.src].slice(0,10)});
+      if(p&&p.id===projectId&&p[doc]?.id===documentId&&block)changeBlock(b.id,{sources:[...(block.sources||[]).filter(Boolean),...uploaded].slice(0,10)});
     }catch(e){notify((e as Error).message);}
   }
   function format(command:string){
@@ -561,12 +635,7 @@ function App(){
                     <label className="check-label"><input type="checkbox" checked={!!b.striped} onChange={e=>changeBlock(b.id,{striped:e.target.checked})}/> Полосатая таблица</label>
                     <label className="check-label"><input type="checkbox" checked={!!b.compact} onChange={e=>changeBlock(b.id,{compact:e.target.checked})}/> Компактная таблица</label></>}
                   {b.type==='map'&&<div className="button-fields">{(['latitude','longitude','zoom'] as const).map((key,i)=><label className="field" key={key}>{['Широта','Долгота','Масштаб'][i]}<input type="number" step={key==='zoom'?'1':'any'} value={b[key]??(key==='zoom'?14:0)} onChange={e=>changeBlock(b.id,{[key]:Number(e.target.value)})}/></label>)}<input placeholder="Подпись" value={b.caption||''} onChange={e=>changeBlock(b.id,{caption:e.target.value})}/></div>}
-                  {galleryTypes.includes(b.type)&&<div className="button-fields">
-                    <textarea aria-label="Адреса изображений" value={(b.sources||[]).join('\n')} onChange={e=>changeBlock(b.id,{sources:e.target.value.split('\n').slice(0,10)})}/>
-                    <small className="field-note">Один URL на строку, до 10 изображений</small>
-                    <label className="secondary small"><Upload size={15}/> Добавить изображение<input type="file" accept="image/png,image/jpeg,image/webp" onChange={e=>void uploadGallery(b,e.target.files?.[0])}/></label>
-                    <input placeholder="Подпись" value={b.caption||''} onChange={e=>changeBlock(b.id,{caption:e.target.value})}/>
-                  </div>}
+                  {galleryTypes.includes(b.type)&&<GalleryEditor block={b} onChange={patch=>changeBlock(b.id,patch)} onUpload={files=>uploadGallery(b,files)} renderImage={src=><PrivateMedia src={src}/>}/>}
                   {b.type==='divider'&&<hr/>}
                   {mediaTypes.includes(b.type)&&<div className="media-field">
                     {b.src && <PrivateMedia src={b.src} kind={b.type==='document'?'document':b.type==='image'?'image':b.type==='video'||b.type==='animation'?'video':'audio'} alt={b.caption||'Медиа'}/>}
@@ -626,12 +695,14 @@ function App(){
           <button title="Отменить" disabled={!edits.current.get(selected)?.undo.length} onClick={()=>undoRedo()}><Undo2 size={20}/></button>
           <button title="Повторить" disabled={!edits.current.get(selected)?.redo.length} onClick={()=>undoRedo(true)}><Redo2 size={20}/></button>
           <button title="Добавить таблицу" onClick={()=>addBlock('table')}><Table2 size={20}/></button>
+          <button title="Добавить формулу" onClick={()=>addBlock('math')}><Sigma size={20}/></button>
+          <button title="Добавить код" onClick={()=>addBlock('code')}><Code2 size={20}/></button>
         </div>
         <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={e=>{void addPickedFile(e.target.files?.[0],true);e.target.value='';}}/>
         <input ref={filePicker} type="file" accept="image/*,video/*,audio/*,application/pdf" hidden onChange={e=>{void addPickedFile(e.target.files?.[0]);e.target.value='';}}/>
         <div className="mobile-credit">Rich Post Studio</div>
       </div>}
-      {page==='editor'&&emojiOpen&&<EmojiKeyboard onInsert={insertEmoji} onClose={()=>setEmojiOpen(false)} renderPremium={id=><EmojiIcon id={id}/>}
+      {page==='editor'&&emojiOpen&&<EmojiKeyboard onInsert={insertEmoji} onInsertArt={insertEmojiRows} importPack={link=>api('/emoji-pack','POST',{link})} onClose={()=>setEmojiOpen(false)} renderPremium={(id,alt)=><EmojiIcon id={id} alt={alt}/>}
         premiumIds={(state?.projects||[]).flatMap(p=>[p.main,p.ephemeral].flatMap(d=>(d?.blocks||[]).flatMap(b=>[...(b.html||'').matchAll(/data-emoji-id="(\d{1,20})"/g)].map(m=>m[1]).concat(b.emojiId?[b.emojiId]:[]))))}/>}
     </div>
     {modal&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setModal(null);}}><div className="modal" role="dialog" aria-modal="true">

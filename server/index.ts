@@ -54,22 +54,33 @@ app.get('/api/version',route((req,res)=>{
 const emojiCache=new Map<string,Promise<{bytes:ArrayBuffer;mime:string}>>();
 app.get('/api/emoji/:id',route(async(req,res)=>{
   const id=String(req.params.id);if(!/^\d{1,20}$/.test(id))throw new Error('Некорректный ID');
-  let pending=emojiCache.get(id);
+  const animated=req.query.animated==='1',key=(animated?'asset:':'thumb:')+id;
+  let pending=emojiCache.get(key);
   if(!pending){
     pending=(async()=>{
       const sticker=(await telegram('getCustomEmojiStickers',{custom_emoji_ids:[id]}))[0];
       if(!sticker)throw new Error('Эмодзи не найдено');
-      const file=await telegram('getFile',{file_id:sticker.thumbnail?.file_id||(!sticker.is_animated&&!sticker.is_video?sticker.file_id:'')});
+      const file=await telegram('getFile',{file_id:animated?sticker.file_id:sticker.thumbnail?.file_id||(!sticker.is_animated&&!sticker.is_video?sticker.file_id:'')});
+      if(!file?.file_path)throw new Error('Изображение недоступно');
       const r=await fetch('https://api.telegram.org/file/bot'+process.env.TELEGRAM_BOT_TOKEN+'/'+file.file_path,{signal:AbortSignal.timeout(9000)});
-      const mime=(r.headers.get('content-type')||'').split(';')[0];
-      if(!r.ok||!['image/webp','image/jpeg','image/png'].includes(mime))throw new Error('Изображение недоступно');
-      const bytes=await r.arrayBuffer();if(bytes.byteLength>1024*1024)throw new Error('Изображение слишком большое');
+      const ext=String(file.file_path).split('.').pop()?.toLowerCase();
+      const mime=ext==='tgs'?'application/x-tgsticker':ext==='webm'?'video/webm':ext==='webp'?'image/webp':ext==='jpg'||ext==='jpeg'?'image/jpeg':ext==='png'?'image/png':'';
+      if(!r.ok||!mime||(!animated&&!mime.startsWith('image/')))throw new Error('Изображение недоступно');
+      const bytes=await r.arrayBuffer();if(bytes.byteLength>4*1024*1024)throw new Error('Изображение слишком большое');
       return {bytes,mime};
     })();
     if(emojiCache.size>=128)emojiCache.delete(emojiCache.keys().next().value!);
-    emojiCache.set(id,pending);pending.catch(()=>emojiCache.delete(id));
+    emojiCache.set(key,pending);pending.catch(()=>emojiCache.delete(key));
   }
   const {bytes,mime}=await pending;res.type(mime).set('Cache-Control','private, max-age=86400').send(Buffer.from(bytes));
+}));
+app.post('/api/emoji-pack',route(async(req,res)=>{
+  const input=String(req.body?.link||'').trim();
+  const match=input.match(/^(?:(?:https?:\/\/)?(?:www\.)?t\.me\/addemoji\/|tg:\/\/addemoji\?set=)?([A-Za-z][A-Za-z0-9_]{0,63})(?:\?.*)?$/i);
+  if(!match)throw new Error('Вставьте ссылку на набор t.me/addemoji/…');
+  const pack=await telegram('getStickerSet',{name:match[1]});
+  if(pack.sticker_type!=='custom_emoji')throw new Error('Это не набор премиум-эмодзи');
+  res.json({name:pack.name,title:pack.title,items:pack.stickers.filter((s:any)=>/^\d{1,20}$/.test(s.custom_emoji_id||'')).slice(0,200).map((s:any)=>({id:s.custom_emoji_id,emoji:s.emoji||'🙂'}))});
 }));
 app.post('/api/projects',route((req,res)=>{
   const name=typeof req.body.name==='string'?req.body.name.trim().slice(0,120):'Новый проект';

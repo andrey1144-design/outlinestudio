@@ -35,17 +35,20 @@ async function mediaBlob(e:Env,key:string):Promise<Blob|null>{
   });
   return new Blob(chunks,{type:info.mime});
 }
-async function emojiBlob(e:Env,id:string):Promise<Blob>{
-  const key='emoji:'+id;
+async function emojiBlob(e:Env,id:string,animated=false):Promise<Blob>{
+  const key=(animated?'emoji-asset:':'emoji:')+id;
   const cached=await mediaBlob(e,key);if(cached)return cached;
   const stickers=await tg(e,'getCustomEmojiStickers',{custom_emoji_ids:[id]});
   const sticker=stickers?.[0];if(!sticker)fail('Премиум-эмодзи не найден');
-  const file=await tg(e,'getFile',{file_id:sticker.thumbnail?.file_id||(!sticker.is_animated&&!sticker.is_video?sticker.file_id:'')});
+  const file=await tg(e,'getFile',{file_id:animated?sticker.file_id:sticker.thumbnail?.file_id||(!sticker.is_animated&&!sticker.is_video?sticker.file_id:'')});
   if(!file?.file_path)fail('Изображение эмодзи недоступно');
   const response=await fetch('https://api.telegram.org/file/bot'+e.TELEGRAM_BOT_TOKEN+'/'+file.file_path,{signal:AbortSignal.timeout(9000)});
   if(!response.ok)fail('Не удалось загрузить эмодзи');
-  const blob=await response.blob();
-  if(blob.size>1024*1024||!['image/webp','image/jpeg','image/png'].includes(blob.type))fail('Неподдерживаемое изображение эмодзи');
+  const ext=String(file.file_path).split('.').pop()?.toLowerCase();
+  const mime=ext==='tgs'?'application/x-tgsticker':ext==='webm'?'video/webm':ext==='webp'?'image/webp':ext==='jpg'||ext==='jpeg'?'image/jpeg':ext==='png'?'image/png':'';
+  if(!mime||(!animated&&!mime.startsWith('image/')))fail('Неподдерживаемое изображение эмодзи');
+  const blob=new Blob([await response.arrayBuffer()],{type:mime});
+  if(blob.size>4*1024*1024)fail('Слишком большой файл эмодзи');
   const raw=new Uint8Array(await blob.arrayBuffer());
   const statements=[sql(e,'INSERT OR IGNORE INTO media VALUES(?,?,?)',key,blob.type,blob.size)];
   for(let offset=0,part=0;offset<raw.length;offset+=512*1024,part++)
@@ -442,7 +445,7 @@ export default {
         if(emoji){
           const p=await sharedProject(e,emoji[1]),id=emoji[2];
           if(!p||!p.main.blocks.some(b=>b.emojiId===id||(b.html||'').includes('data-emoji-id="'+id+'"')))return new Response(null,{status:404});
-          const blob=await emojiBlob(e,id);
+          const blob=await emojiBlob(e,id,url.searchParams.get('animated')==='1');
           return new Response(blob,{headers:{'Content-Type':blob.type,'Cache-Control':'private, max-age=86400','X-Content-Type-Options':'nosniff'}});
         }
         if(/^\/s\/[a-f0-9]{64}$/.test(path)){
@@ -501,8 +504,17 @@ export default {
           return json({error:'Недопустимый запрос'},403);
         const emoji=path.match(/^\/api\/emoji\/(\d{1,20})$/);
         if(emoji&&req.method==='GET'){
-          const blob=await emojiBlob(e,emoji[1]);
+          const blob=await emojiBlob(e,emoji[1],url.searchParams.get('animated')==='1');
           return new Response(blob,{headers:{'Content-Type':blob.type,'Cache-Control':'private, max-age=86400','X-Content-Type-Options':'nosniff'}});
+        }
+        if(path==='/api/emoji-pack'&&req.method==='POST'){
+          const body=await req.json() as any;
+          const input=String(body.link||'').trim();
+          const match=input.match(/^(?:(?:https?:\/\/)?(?:www\.)?t\.me\/addemoji\/|tg:\/\/addemoji\?set=)?([A-Za-z][A-Za-z0-9_]{0,63})(?:\?.*)?$/i);
+          if(!match)fail('Вставьте ссылку на набор t.me/addemoji/…');
+          const pack=await tg(e,'getStickerSet',{name:match[1]});
+          if(pack.sticker_type!=='custom_emoji')fail('Это не набор премиум-эмодзи');
+          return json({name:pack.name,title:pack.title,items:pack.stickers.filter((s:any)=>/^\d{1,20}$/.test(s.custom_emoji_id||'')).slice(0,200).map((s:any)=>({id:s.custom_emoji_id,emoji:s.emoji||'🙂'}))});
         }
         if(path==='/api/version'&&req.method==='GET'){
           const row=await sql(e,'SELECT updated_at FROM projects WHERE id=?',url.searchParams.get('id')||'').first<{updated_at:string}>();
