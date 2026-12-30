@@ -1,6 +1,7 @@
 import { blockTypes, type Project, type Post, type Block } from '../shared/model.js';
 import { richText, plainText, safeUrl } from '../shared/rich.js';
 import { emojiNodes, applyEmojiAlternatives, emojiDeliveryWarning } from '../shared/emoji.js';
+import { navigationData, navigationKey } from '../shared/navigation.js';
 import { textTypes, mediaTypes, galleryTypes, extraFields, extraBlock, listItems } from '../shared/blocks.js';
 
 interface Statement {
@@ -226,7 +227,7 @@ async function seed(e:Env){
     sql(e,'INSERT OR IGNORE INTO callbacks VALUES(?,?,?,?)','rp:'+button.replaceAll('-',''),p.id,button,p.ephemeral.id)
   ]);
 }
-async function compile(e:Env,post:Post,origin:string,source:Project){
+async function compile(e:Env,post:Post,origin:string,source:Project,nativeNavigation=false){
   const blocks:any[]=[],files=new Map<string,Blob>();
   const mediaRefs:string[]=[];
   const botId=e.TELEGRAM_BOT_TOKEN?.split(':')[0]||'';
@@ -245,8 +246,12 @@ async function compile(e:Env,post:Post,origin:string,source:Project){
     }
     const name='file'+files.size;files.set(name,blob);return 'attach://'+name;
   };
-  let row:any[]=[];let count=0;let length=0;
-  const flush=()=>{if(row.length){blocks.push({type:'buttons',buttons:row,align:'left'});row=[];}};
+  let row:any[]=[];let nativeRow:any[]=[];const keyboard:any[][]=[];let count=0;let length=0;
+  const flush=()=>{if(row.length){
+    if(nativeNavigation)keyboard.push(nativeRow);
+    else blocks.push({type:'buttons',buttons:row,align:'left'});
+    row=[];nativeRow=[];
+  }};
   for(const b of post.blocks){
     length+=Array.from(plainText(b.html||'')).length+Array.from(b.label||'').length+Array.from(b.caption||'').length;
     if(length>32768)fail('Превышен лимит текста Telegram');
@@ -261,10 +266,19 @@ async function compile(e:Env,post:Post,origin:string,source:Project){
         if(!b.target||!uuid.test(b.id))fail('Кнопка не связана с документом');
         button.callback_data='rp:'+b.id.replaceAll('-','');
       }else fail('Некорректная ссылка кнопки');
-      row.push(button);if(row.length===8)flush();
+      row.push(button);
+      if(nativeNavigation){
+        const native:any={...button,text:b.label.trim()};
+        if(b.emojiId)native.icon_custom_emoji_id=b.emojiId;
+        if(native.style==='link')delete native.style;
+        if(b.action==='screen'||b.action==='ephemeral')native.callback_data=navigationData(b.id);
+        nativeRow.push(native);
+      }
+      if(row.length===8)flush();
       if(b.action==='screen'&&b.target&&source.browserLinks){
         const token=await shareToken(e,b.target,source.id);
-        row.push({text:'↗ Экран в браузере',url:origin+'/s/'+token});
+        const link={text:'↗ Экран в браузере',url:origin+'/s/'+token};
+        row.push(link);if(nativeNavigation)nativeRow.push(link);
         if(row.length===8)flush();
       }
       continue;
@@ -291,13 +305,14 @@ async function compile(e:Env,post:Post,origin:string,source:Project){
       blocks.push({type,[type]:{type,media,...(['photo','video','animation'].includes(type)&&b.spoiler?{has_spoiler:true}:{}),...(['photo','video','animation'].includes(type)&&b.captionAbove?{show_caption_above_media:true}:{})},...(b.caption?{caption:{text:b.caption}}:{})});
     }
   }
-  flush();if(!blocks.length)fail('Сообщение пустое');
+  flush();if(!blocks.length&&keyboard.length)blocks.push({type:'paragraph',text:'\u200b'});
+  if(!blocks.length)fail('Сообщение пустое');
   const rich_message={blocks};
   const ids=emojiNodes(rich_message).map(n=>n.custom_emoji_id);
   if(ids.length){
     applyEmojiAlternatives(rich_message,await emojiAlternatives(e,ids));
   }
-  return {rich_message,files,mediaRefs};
+  return {rich_message,files,mediaRefs,...(nativeNavigation?{reply_markup:{inline_keyboard:keyboard}}:{})};
 }
 async function rememberMedia(e:Env,refs:string[],message:any){
   if(!message?.rich_message?.blocks)return;
@@ -393,8 +408,9 @@ async function traceScreen(e:Env,stage:string,detail:string){
 async function callback(e:Env,q:any,origin:string){
   const answer=async(text?:string)=>{try{await tg(e,'answerCallbackQuery',{callback_query_id:q.id,...(text?{text,show_alert:true}:{})});}catch{/* expired */}};
   const reject=async(stage:string,text:string)=>{await traceScreen(e,stage,'Переход отклонён');if(q?.id)await answer(text);};
-  if(!q?.id||!q?.from?.id||!q?.message||!/^rp:[0-9a-f]{32}$/i.test(q.data||'')){await reject('invalid_query','Кнопка недоступна');return;}
-  const m=await sql(e,'SELECT * FROM callbacks WHERE data=?',q.data).first<any>();
+  const key=navigationKey(q?.data);
+  if(!q?.id||!q?.from?.id||!q?.message||!key){await reject('invalid_query','Кнопка недоступна');return;}
+  const m=await sql(e,'SELECT * FROM callbacks WHERE data=?',key).first<any>();
   if(!m){await reject('missing_mapping','Кнопка устарела. Обновите публикацию в студии.');return;}
   const p=await project(e,m.project_id), chat=String(q.message.chat?.id||'');
   const ephemeral=typeof q.message.ephemeral_message_id==='number';
@@ -411,15 +427,15 @@ async function callback(e:Env,q:any,origin:string){
   if(!target||!targetDoc||(b.action==='ephemeral'&&targetDoc.id!==m.target_id)){await reject('missing_target','Экран недоступен');return;}
   let stage='compile';
   try{
-    const c=await compile(e,targetDoc,origin,target);
+    const c=await compile(e,targetDoc,origin,target,true);
     const document=b.action==='screen'?'main':'ephemeral';
     if(ephemeral && (view || b.action==='screen')){
       stage='edit_ephemeral';
-      await sendRich(e,{chat_id:chat,receiver_user_id:q.from.id,ephemeral_message_id:q.message.ephemeral_message_id,rich_message:c.rich_message},c.files,'editEphemeralMessageText');
+      await sendRich(e,{chat_id:chat,receiver_user_id:q.from.id,ephemeral_message_id:q.message.ephemeral_message_id,rich_message:c.rich_message,reply_markup:c.reply_markup},c.files,'editEphemeralMessageText');
       await sql(e,'INSERT OR REPLACE INTO view_origins VALUES(?,?,?,?,?)',chat,q.message.ephemeral_message_id,q.from.id,target.id,document).run();
     }else{
       stage='send_ephemeral';
-      const result=await sendRich(e,{rich_message:c.rich_message,ephemeral_message_parameters:{callback_query_id:q.id,...(!ephemeral?{replace_callback_query_message:b.action==='screen'||!!b.replace}:{})}},c.files);
+      const result=await sendRich(e,{rich_message:c.rich_message,reply_markup:c.reply_markup,ephemeral_message_parameters:{callback_query_id:q.id,...(!ephemeral?{replace_callback_query_message:b.action==='screen'||!!b.replace}:{})}},c.files);
       if(typeof result?.ephemeral_message_id!=='number')throw Error('Telegram не вернул ID персонального сообщения');
       await sql(e,'INSERT OR REPLACE INTO view_origins VALUES(?,?,?,?,?)',chat,result.ephemeral_message_id,q.from.id,target.id,document).run();
       await rememberMedia(e,c.mediaRefs,result);
