@@ -1,9 +1,11 @@
 import React, { useDeferredValue, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Layers3, LayoutGrid, PenLine, History, Settings2, Plus, ChevronRight, ChevronDown, Send, Eye, FileText, LockKeyhole, Check, Cloud, CircleHelp, MoreHorizontal, GripVertical, Heading, Type, Quote, List, Code2, Minus, Image as ImageIcon, Video, AudioLines, MousePointer2, Bold, Italic, Underline, Strikethrough, Link2, ArrowUp, ArrowDown, Trash2, Upload, ExternalLink, ShieldCheck, X, Menu, AlertCircle, Smartphone, Search, Bot } from 'lucide-react';
+import { Layers3, LayoutGrid, PenLine, History, Settings2, Plus, ChevronRight, ChevronDown, Send, Eye, FileText, LockKeyhole, Check, Cloud, CircleHelp, MoreHorizontal, GripVertical, Heading, Type, Quote, List, Code2, Minus, Image as ImageIcon, Video, AudioLines, MousePointer2, Bold, Italic, Underline, Strikethrough, Link2, ArrowUp, ArrowDown, Trash2, Upload, ExternalLink, ShieldCheck, X, Menu, AlertCircle, Smartphone, Search, Bot, ChevronLeft, MoreVertical, ArrowUpDown, Paperclip, Smile, AlignLeft, Undo2, Redo2, Table2 } from 'lucide-react';
 import type { Block, BlockType, Project, Publication } from '../shared/model.js';
 import { textTypes, mediaTypes, galleryTypes } from '../shared/model.js';
+import { EmojiKeyboard } from './EmojiKeyboard.js';
 import './style.css';
+import './composer.css';
 
 type Page='editor'|'projects'|'history'|'settings';
 type Doc='main'|'ephemeral';
@@ -129,6 +131,14 @@ function App(){
   const [modal,setModal]=useState<'new'|'publish'|'rename'|'help'|null>(null);
   const [addOpen,setAddOpen]=useState(false);
   const [mobileNav,setMobileNav]=useState(false);
+  const [emojiOpen,setEmojiOpen]=useState(false);
+  const [formatOpen,setFormatOpen]=useState(false);
+  const [mobileOptions,setMobileOptions]=useState(false);
+  const [reordering,setReordering]=useState(false);
+  const [mobilePreview,setMobilePreview]=useState(false);
+  const edits=useRef(new Map<string,{undo:Project[];redo:Project[];time:number}>());
+  const imagePicker=useRef<HTMLInputElement>(null);
+  const filePicker=useRef<HTMLInputElement>(null);
   const [notice,setNotice]=useState('');
   const [name,setName]=useState('');
   const [channel,setChannel]=useState(()=>localStorage.getItem('rich-channel')||'');
@@ -154,6 +164,21 @@ function App(){
   const previewProjects=useDeferredValue(state?.projects);
   const current=project?.[doc];
   const notify=(s:string)=>{setNotice(s);window.setTimeout(()=>setNotice(n=>n===s?'':n),4500);};
+  function toggleEmoji(){
+    if(!emojiOpen){
+      const s=window.getSelection();
+      if(s?.rangeCount&&activeRef.current?.contains(s.anchorNode))selection.current=s.getRangeAt(0).cloneRange();
+      activeRef.current?.blur();setAddOpen(false);setFormatOpen(false);
+    }
+    setEmojiOpen(!emojiOpen);
+  }
+  useEffect(()=>{
+    if(!emojiOpen)return;
+    const viewport=window.visualViewport;
+    const resize=()=>document.documentElement.style.setProperty('--visual-bottom',Math.max(0,window.innerHeight-(viewport?.height||window.innerHeight)-(viewport?.offsetTop||0))+'px');
+    resize();viewport?.addEventListener('resize',resize);viewport?.addEventListener('scroll',resize);
+    return ()=>{viewport?.removeEventListener('resize',resize);viewport?.removeEventListener('scroll',resize);document.documentElement.style.removeProperty('--visual-bottom');};
+  },[emojiOpen]);
   useEffect(()=>{
     const ready=()=>{telegramApp()?.ready?.();telegramApp()?.expand?.();};
     ready();window.addEventListener('telegram-sdk-ready',ready);
@@ -251,11 +276,56 @@ function App(){
     const t=window.setTimeout(()=>{void syncPost(publication).catch(()=>{});},2200);
     return ()=>window.clearTimeout(t);
   },[selected,project,publication]);
-  function update(p:Project){
+  function update(p:Project,record=true){
+    if(record&&latest.current?.id===p.id){
+      const h=edits.current.get(p.id)||{undo:[],redo:[],time:0};
+      const t=Date.now();
+      if(t-h.time>700||!h.undo.length)h.undo.push(latest.current);
+      h.undo=h.undo.slice(-60);h.redo=[];h.time=t;edits.current.set(p.id,h);
+    }
     p={...p,status:'draft',updatedAt:new Date().toISOString()};
     latest.current=p; revision.current++; setSaveState('Сохранение…');
     dirty.current.set(p.id,revision.current);
     setState(s=>s?{...s,projects:s.projects.map(x=>x.id===p.id?p:x).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))}:s);
+  }
+  function undoRedo(redo=false){
+    const p=latest.current,h=p&&edits.current.get(p.id);
+    if(!p||!h)return;
+    const from=redo?h.redo:h.undo,to=redo?h.undo:h.redo,next=from.pop();
+    if(!next)return;
+    to.push(p);h.time=0;activeRef.current?.blur();selection.current=null;update(next,false);
+  }
+  function insertEmoji(emoji:string,id?:string){
+    let el=activeRef.current;
+    if(!el?.isConnected)el=[...document.querySelectorAll<HTMLDivElement>('.editable')].at(-1)||null;
+    if(!el){
+      const p=latest.current;if(!p?.[doc])return;
+      const node=document.createElement('span');node.dataset.emojiId=id||'';node.textContent=emoji;
+      const html=id?node.outerHTML:node.textContent||'';
+      update({...p,[doc]:{...p[doc]!,blocks:[...p[doc]!.blocks,{id:uid(),type:'text',html}]}});
+      return;
+    }
+    const range=selection.current&&el.contains(selection.current.commonAncestorContainer)?selection.current.cloneRange():document.createRange();
+    if(!selection.current||!el.contains(range.commonAncestorContainer)){range.selectNodeContents(el);range.collapse(false);}
+    range.deleteContents();
+    let node:Node=document.createTextNode(emoji);
+    if(id){const span=document.createElement('span');span.dataset.emojiId=id;span.contentEditable='false';span.textContent=emoji;node=span;}
+    range.insertNode(node);range.setStartAfter(node);range.collapse(true);
+    activeRef.current=el;selection.current=range.cloneRange();
+    if(document.activeElement===el){const s=window.getSelection();s?.removeAllRanges();s?.addRange(range);}
+    el.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  async function addPickedFile(file?:File,imageOnly=false){
+    if(!file)return;
+    const type:BlockType=imageOnly||file.type.startsWith('image/')?'image':file.type.startsWith('video/')?'video':file.type.startsWith('audio/')?'audio':'document';
+    const projectId=latest.current?.id,documentId=latest.current?.[doc]?.id;
+    const form=new FormData();form.append('file',file);
+    try{
+      const r=await api('/media','POST',form),p=latest.current;
+      if(!p||p.id!==projectId||p[doc]?.id!==documentId)return;
+      update({...p,[doc]:{...p[doc]!,blocks:[...p[doc]!.blocks,{id:uid(),type,src:r.src}]}});
+      notify('Файл добавлен');
+    }catch(e){notify((e as Error).message);}
   }
   async function selectProject(p:Project){
     try {
@@ -266,7 +336,7 @@ function App(){
     }catch(e){notify((e as Error).message);return;}
     if(latest.current?.id===p.id) p=latest.current;
     latest.current=p;setSelected(p.id);localStorage.setItem('rich-selected',p.id);
-    setSyncState('');
+    setSyncState('');setEmojiOpen(false);setFormatOpen(false);setMobilePreview(false);setReordering(false);
     setDoc('main');setPreviewDoc('main');setPage('editor');setMobileNav(false);setAddOpen(false);
   }
   function changeBlock(id:string,patch:Partial<Block>){
@@ -321,6 +391,7 @@ function App(){
     }catch(e){notify((e as Error).message);}
   }
   function format(command:string){
+    if(command==='emoji'){toggleEmoji();return;}
     if(!activeRef.current?.isConnected){notify('Выберите текстовый блок');return;}
     activeRef.current.focus();
     if(selection.current&&activeRef.current.contains(selection.current.commonAncestorContainer)){
@@ -330,12 +401,6 @@ function App(){
       const url=prompt('URL ссылки (https://…)');
       if(!url||!/^https?:\/\//i.test(url))return;
       document.execCommand('createLink',false,url);
-    }else if(command==='emoji'){
-      const input=prompt('ID премиум-эмодзи или ссылка tg://emoji?id=…');
-      const id=input?.trim().match(/^(?:tg:\/\/emoji\?id=)?(\d{1,20})$/)?.[1];
-      if(!id)return;
-      const node=document.createElement('span');node.dataset.emojiId=id;node.textContent=prompt('Обычный эмодзи для замены','🙂')||'🙂';
-      document.execCommand('insertHTML',false,node.outerHTML);
     }else if(['date_time','mathematical_expression','anchor_link','reference','reference_link','email_address','phone_number','bank_card_number','ton_address','mention','hashtag','cashtag','bot_command','text_mention','button_url'].includes(command)){
       const value=prompt(command==='date_time'?'Дата и время (например 2027-01-15 12:00)':command==='mathematical_expression'?'Формула LaTeX':command==='text_mention'?'Числовой ID пользователя':command==='button_url'?'URL кнопки (https://…)':'Значение или имя ссылки');
       if(value===null)return;
@@ -402,13 +467,34 @@ function App(){
       <button className="new-project" onClick={openNew}><Plus size={17}/> Новый проект</button>
       <div className="side-bottom"><div className="workspace-avatar"><Layers3 size={18}/></div><div><strong>Локальная студия</strong><small>Рабочее пространство</small></div><button className="icon-btn" title="Справка" onClick={()=>setModal('help')}><CircleHelp size={18}/></button></div>
     </aside>
-    <div className="main-shell">
+    <div className={'main-shell '+(page==='editor'?'composer-shell':'')}>
+      {page==='editor'&&<header className="mobile-composer-header">
+        <div className="mobile-app-title"><strong>Rich Post Studio</strong><div>
+          <button aria-label="Меню" onClick={()=>setMobileOptions(v=>!v)}><MoreVertical size={19}/></button>
+          <button aria-label="Закрыть студию" onClick={()=>{if(telegramApp()?.close)telegramApp().close();else switchPage('projects');}}><X size={20}/></button>
+        </div></div>
+        <div className="mobile-draft-bar">
+          <button className="mobile-square" aria-label="К проектам" onClick={()=>switchPage('projects')}><ChevronLeft size={20}/></button>
+          <button className="mobile-draft-title" onClick={()=>{if(project){setName(project.name);setModal('rename');}}}><small>● {saveState==='Сохранено'?'Черновик':saveState}</small><strong>{project?.name||'Без названия'}</strong></button>
+          <button className={'mobile-square '+(reordering?'mobile-selected':'')} aria-label="Порядок блоков" onClick={()=>setReordering(v=>!v)}><ArrowUpDown size={19}/></button>
+          <button className="mobile-next" onClick={openPublish} disabled={!project}><Send size={16}/> Далее</button>
+        </div>
+        {mobileOptions&&<div className="mobile-options">
+          <button onClick={()=>{setMobileOptions(false);switchPage('projects');}}>Проекты</button>
+          <button onClick={()=>{setDoc('main');setPreviewDoc('main');setMobileOptions(false);setMobilePreview(false);}}>Основной пост</button>
+          <button onClick={()=>{if(!project?.ephemeral)createEphemeral();else{setDoc('ephemeral');setPreviewDoc('ephemeral');}setMobileOptions(false);setMobilePreview(false);}}>Эфемерное сообщение</button>
+          <button onClick={()=>{setMobilePreview(v=>!v);setMobileOptions(false);}}>{mobilePreview?'Редактировать':'Предпросмотр'}</button>
+          <button onClick={()=>{setMobileOptions(false);switchPage('settings');}}>Настройки</button>
+          <button onClick={()=>{setMobileOptions(false);switchPage('history');}}>Публикации</button>
+          {publication&&<button onClick={()=>{setMobileOptions(false);void syncPost(publication).catch(()=>{});}}>Обновить в канале</button>}
+        </div>}
+      </header>}
       <header className="topbar"><button className="icon-btn mobile-menu" onClick={()=>setMobileNav(true)}><Menu size={21}/></button>
         <div className="crumb"><span>Студия</span><ChevronRight size={15}/><strong>{nav.find(n=>n[0]===page)?.[2]}</strong></div>
         <div className="top-actions"><span className={'connection '+(state?.telegram.configured?'connected':'')}><i/> {state?.telegram.configured?'Бот настроен':'Бот не подключён'}</span>
           {page==='editor'&&<button className="primary" onClick={openPublish} disabled={!project}><Send size={16}/> Опубликовать</button>}</div>
       </header>
-      {page==='editor'&&project&&current&&<main className="workspace">
+      {page==='editor'&&project&&current&&<main className={'workspace '+(mobilePreview?'mobile-preview ':'')+(reordering?'reordering ':'')+(formatOpen?'format-open':'')}>
         <div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> РАБОЧАЯ ОБЛАСТЬ</div><h1>Редактор поста</h1><p>Создавайте и оформляйте Rich Messages для Telegram.</p></div>
           <div className="save-indicator"><Cloud size={17}/>{saveState}</div></div>
         <div className="editor-grid">
@@ -504,6 +590,24 @@ function App(){
         <button className="secondary" disabled={busy||!channel.trim()} onClick={()=>{localStorage.setItem('rich-channel',channel);void checkConnection(true);}}>Проверить права канала</button>
         {result&&<div className="result">{result}</div>}</div></main>}
       {!state&&<div className="loading">Загрузка студии…</div>}
+      {page==='editor'&&project&&<div className="mobile-composer-tools">
+        {addOpen&&<div className="mobile-block-menu">{(Object.entries(meta) as [BlockType,typeof meta[BlockType]][]).map(([type,m])=><button key={type} onClick={()=>addBlock(type)}><m.icon size={18}/>{m.label}</button>)}</div>}
+        <div className="mobile-tool-row" onMouseDown={e=>{if((e.target as Element).closest('button'))e.preventDefault();}}>
+          <button title="Добавить блок" onClick={()=>{setAddOpen(v=>!v);setEmojiOpen(false);}}><Plus size={20}/></button>
+          <button title="Добавить изображение" onClick={()=>imagePicker.current?.click()}><ImageIcon size={20}/></button>
+          <button title="Прикрепить файл" onClick={()=>filePicker.current?.click()}><Paperclip size={20}/></button>
+          <button title="Эмодзи" className={emojiOpen?'tool-active':''} onClick={toggleEmoji}><Smile size={20}/></button>
+          <button title="Форматирование" className={formatOpen?'tool-active':''} onClick={()=>{setFormatOpen(v=>!v);setEmojiOpen(false);}}><AlignLeft size={20}/></button>
+          <button title="Отменить" disabled={!edits.current.get(selected)?.undo.length} onClick={()=>undoRedo()}><Undo2 size={20}/></button>
+          <button title="Повторить" disabled={!edits.current.get(selected)?.redo.length} onClick={()=>undoRedo(true)}><Redo2 size={20}/></button>
+          <button title="Добавить таблицу" onClick={()=>addBlock('table')}><Table2 size={20}/></button>
+        </div>
+        <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={e=>{void addPickedFile(e.target.files?.[0],true);e.target.value='';}}/>
+        <input ref={filePicker} type="file" accept="image/*,video/*,audio/*,application/pdf" hidden onChange={e=>{void addPickedFile(e.target.files?.[0]);e.target.value='';}}/>
+        <div className="mobile-credit">Rich Post Studio</div>
+      </div>}
+      {page==='editor'&&emojiOpen&&<EmojiKeyboard onInsert={insertEmoji} onClose={()=>setEmojiOpen(false)} renderPremium={id=><EmojiIcon id={id}/>}
+        premiumIds={(state?.projects||[]).flatMap(p=>[p.main,p.ephemeral].flatMap(d=>(d?.blocks||[]).flatMap(b=>[...(b.html||'').matchAll(/data-emoji-id="(\d{1,20})"/g)].map(m=>m[1]).concat(b.emojiId?[b.emojiId]:[]))))}/>}
     </div>
     {modal&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setModal(null);}}><div className="modal" role="dialog" aria-modal="true">
       <div className="modal-head"><h2>{modal==='new'?'Новый проект':modal==='rename'?'Переименовать проект':modal==='publish'?'Публикация в Telegram':'Справка'}</h2><button className="icon-btn" onClick={()=>setModal(null)}><X size={19}/></button></div>
