@@ -1,5 +1,6 @@
 import { blockTypes, type Project, type Post, type Block } from '../shared/model.js';
 import { richText, plainText, safeUrl } from '../shared/rich.js';
+import { emojiNodes, applyEmojiAlternatives, emojiDeliveryWarning } from '../shared/emoji.js';
 import { textTypes, mediaTypes, galleryTypes, extraFields, extraBlock, listItems } from '../shared/blocks.js';
 
 interface Statement {
@@ -104,6 +105,15 @@ async function tg(e:Env,method:string,body:Record<string,unknown>|FormData):Prom
   const result=await response.json() as any;
   if(!result.ok)fail(String(result.description||'Ошибка Telegram').replaceAll(token,'[скрыто]'));
   return result.result;
+}
+async function emojiAlternatives(e:Env,ids:string[]){
+  const alternatives=new Map<string,string>();
+  const unique=[...new Set(ids)];
+  for(let i=0;i<unique.length;i+=200){
+    const stickers=await tg(e,'getCustomEmojiStickers',{custom_emoji_ids:unique.slice(i,i+200)});
+    for(const s of stickers||[])if(s.custom_emoji_id&&s.emoji)alternatives.set(s.custom_emoji_id,s.emoji);
+  }
+  return alternatives;
 }
 async function project(e:Env,id:string):Promise<Project|null>{
   const row=await sql(e,'SELECT body FROM projects WHERE id=?',id).first<{body:string}>();
@@ -271,7 +281,12 @@ async function compile(e:Env,post:Post,origin:string){
     }
   }
   flush();if(!blocks.length)fail('Сообщение пустое');
-  return {rich_message:{blocks},files,mediaRefs};
+  const rich_message={blocks};
+  const ids=emojiNodes(rich_message).map(n=>n.custom_emoji_id);
+  if(ids.length){
+    applyEmojiAlternatives(rich_message,await emojiAlternatives(e,ids));
+  }
+  return {rich_message,files,mediaRefs};
 }
 async function rememberMedia(e:Env,refs:string[],message:any){
   if(!message?.rich_message?.blocks)return;
@@ -289,18 +304,20 @@ async function rememberMedia(e:Env,refs:string[],message:any){
 }
 async function syncEntry(e:Env,entry:any,origin:string,expected?:string){
   const p=await project(e,entry.project_id);if(!p)fail('Проект не найден');
-  if(expected&&p.updatedAt!==expected)return false;
+  if(expected&&p.updatedAt!==expected)return {done:false,warning:''};
   const c=await compile(e,p.main,origin);
   if(expected){
     const row=await sql(e,'SELECT updated_at FROM projects WHERE id=?',p.id).first<{updated_at:string}>();
-    if(row?.updated_at!==expected)return false;
+    if(row?.updated_at!==expected)return {done:false,warning:''};
   }
+  let warning='';
   try{
     const result=await sendRich(e,{chat_id:entry.chat_id,message_id:entry.message_id,rich_message:c.rich_message},c.files,'editMessageText');
     await rememberMedia(e,c.mediaRefs,result);
+    warning=emojiDeliveryWarning(c.rich_message,result?.rich_message);
   }catch(error){if(!(error instanceof Error)||!error.message.includes('message is not modified'))throw error;}
   await sql(e,"UPDATE projects SET body=json_set(body,'$.status','published') WHERE id=? AND updated_at=?",p.id,p.updatedAt).run();
-  return true;
+  return {done:true,warning};
 }
 const pause=(ms:number)=>new Promise<void>(r=>setTimeout(r,ms));
 async function runPublicationSync(e:Env,id:string,version:string,origin:string){
@@ -319,8 +336,8 @@ async function runPublicationSync(e:Env,id:string,version:string,origin:string){
   try{
     const entry=await sql(e,'SELECT * FROM publications WHERE project_id=? ORDER BY created_at DESC LIMIT 1',id).first<any>();
     if(!entry)fail('Публикация не найдена');
-    const done=await syncEntry(e,entry,origin,version);
-    await sql(e,'UPDATE publication_sync SET state=?,detail=\'\' WHERE project_id=? AND version=?',done?'done':'superseded',id,version).run();
+    const result=await syncEntry(e,entry,origin,version);
+    await sql(e,'UPDATE publication_sync SET state=?,detail=? WHERE project_id=? AND version=?',result.done?'done':'superseded',result.warning,id,version).run();
   }catch(error){
     const detail=error instanceof Error?error.message:'Ошибка Telegram';
     await sql(e,'UPDATE publication_sync SET state=\'error\',detail=? WHERE project_id=? AND version=?',
@@ -516,6 +533,18 @@ export default {
           if(pack.sticker_type!=='custom_emoji')fail('Это не набор премиум-эмодзи');
           return json({name:pack.name,title:pack.title,items:pack.stickers.filter((s:any)=>/^\d{1,20}$/.test(s.custom_emoji_id||'')).slice(0,200).map((s:any)=>({id:s.custom_emoji_id,emoji:s.emoji||'🙂'}))});
         }
+        if(path==='/api/emoji-check'&&req.method==='POST'){
+          const b=await req.json() as any,p=await project(e,String(b.projectId||''));
+          if(!p)fail('Проект не найден');
+          const nodes=[p.main,p.ephemeral].filter(Boolean).flatMap(d=>d!.blocks.flatMap(block=>[
+            ...emojiNodes(richText(block.html||'')),
+            ...(block.emojiId?[{type:'custom_emoji' as const,custom_emoji_id:block.emojiId,alternative_text:'🙂'}]:[])
+          ]));
+          const alternatives=await emojiAlternatives(e,nodes.map(n=>n.custom_emoji_id));
+          return json({total:nodes.length,unique:new Set(nodes.map(n=>n.custom_emoji_id)).size,
+            found:nodes.filter(n=>alternatives.has(n.custom_emoji_id)).length,
+            differentAlternatives:nodes.filter(n=>alternatives.has(n.custom_emoji_id)&&alternatives.get(n.custom_emoji_id)!==n.alternative_text).length});
+        }
         if(path==='/api/version'&&req.method==='GET'){
           const row=await sql(e,'SELECT updated_at FROM projects WHERE id=?',url.searchParams.get('id')||'').first<{updated_at:string}>();
           return row?json({updatedAt:row.updated_at}):json({error:'Проект не найден'},404);
@@ -597,14 +626,14 @@ export default {
           await e.DB.batch([
             sql(e,'INSERT INTO publications VALUES(?,?,?,?,?)',entry.id,p.id,entry.chatId,entry.messageId,entry.createdAt),
             sql(e,"UPDATE projects SET body=json_set(body,'$.status','published') WHERE id=? AND updated_at=?",p.id,p.updatedAt)
-          ]);return json(entry);
+          ]);return json({...entry,emojiWarning:emojiDeliveryWarning(c.rich_message,result?.rich_message)});
         }
         if(path==='/api/sync'&&req.method==='POST'){
           const b=await req.json() as any;
           const entry=await sql(e,'SELECT * FROM publications WHERE id=?',String(b.publicationId||'')).first<any>();
           if(!entry)fail('Публикация не найдена');
-          await syncEntry(e,entry,origin);
-          return json({ok:true});
+          const result=await syncEntry(e,entry,origin);
+          return json({ok:true,emojiWarning:result.warning});
         }
         return json({error:'Маршрут не найден'},404);
       }

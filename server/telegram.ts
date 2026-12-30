@@ -4,6 +4,7 @@ import { db, dataDir, getProject, id, now } from './db.js';
 import { richText, safeUrl } from './validation.js';
 import type { Post, Project } from '../shared/model.js';
 import { textTypes, mediaTypes, galleryTypes, extraBlock, listItems } from '../shared/blocks.js';
+import { emojiNodes, applyEmojiAlternatives, emojiDeliveryWarning } from '../shared/emoji.js';
 
 export class TelegramError extends Error {
   constructor(message:string, public code=502) { super(message); }
@@ -31,6 +32,16 @@ export async function telegram(method:string, payload:Record<string,any>={}, fil
     if(e instanceof TelegramError) throw e;
     throw new TelegramError('Не удалось связаться с Telegram. Проверьте сеть и состояние бота.');
   }
+}
+async function prepareEmoji(message:unknown,api:typeof telegram=telegram){
+  const ids=[...new Set(emojiNodes(message).map(n=>n.custom_emoji_id))];
+  if(!ids.length)return;
+  const alternatives=new Map<string,string>();
+  for(let i=0;i<ids.length;i+=200){
+    const stickers=await api('getCustomEmojiStickers',{custom_emoji_ids:ids.slice(i,i+200)});
+    for(const s of stickers||[])if(s.custom_emoji_id&&s.emoji)alternatives.set(s.custom_emoji_id,s.emoji);
+  }
+  applyEmojiAlternatives(message,alternatives);
 }
 export function compile(post:Post):{rich_message:{blocks:any[]},files:Map<string,string>,mediaRefs:string[]} {
   const blocks:any[]=[]; const files=new Map<string,string>();
@@ -128,6 +139,7 @@ export async function checkChannel(chatId:string) {
 export async function publish(project:Project, chatId:string) {
   const channel=await checkChannel(chatId);
   const c=compile(project.main);
+  await prepareEmoji(c.rich_message);
   // Validate linked documents before publishing a button that could not be served.
   if(project.ephemeral) compile(project.ephemeral);
   const result=await telegram('sendRichMessage',{chat_id:channel.chatId,rich_message:c.rich_message},c.files);
@@ -135,17 +147,19 @@ export async function publish(project:Project, chatId:string) {
   const entry={id:id(),projectId:project.id,chatId:String(result.chat.id),messageId:result.message_id,createdAt:now()};
   db.prepare('INSERT INTO PublicationHistory VALUES(?,?,?,?,?)').run(entry.id,entry.projectId,entry.chatId,entry.messageId,entry.createdAt);
   db.prepare("UPDATE Projects SET status='published' WHERE id=?").run(project.id);
-  return entry;
+  return {...entry,emojiWarning:emojiDeliveryWarning(c.rich_message,result?.rich_message)};
 }
 export async function syncPublication(publicationId:string){
   const entry=db.prepare('SELECT * FROM PublicationHistory WHERE id=?').get(publicationId) as any;
   if(!entry)throw new Error('Публикация не найдена');
   const p=getProject(entry.projectId);if(!p)throw new Error('Проект не найден');
   const c=compile(p.main);
-  try{const result=await telegram('editMessageText',{chat_id:entry.chatId,message_id:entry.messageId,rich_message:c.rich_message},c.files);rememberMedia(c.mediaRefs,result);}
+  await prepareEmoji(c.rich_message);
+  let warning='';
+  try{const result=await telegram('editMessageText',{chat_id:entry.chatId,message_id:entry.messageId,rich_message:c.rich_message},c.files);rememberMedia(c.mediaRefs,result);warning=emojiDeliveryWarning(c.rich_message,result?.rich_message);}
   catch(e){if(!(e instanceof Error)||!e.message.includes('message is not modified'))throw e;}
   db.prepare("UPDATE Projects SET status='published' WHERE id=?").run(p.id);
-  return {ok:true};
+  return {ok:true,emojiWarning:warning};
 }
 export async function handleCallback(q:any, api:typeof telegram=telegram) {
   const data=q?.data;
@@ -168,6 +182,7 @@ export async function handleCallback(q:any, api:typeof telegram=telegram) {
   if(!origin || !button || !target || !targetDoc || (button.action==='ephemeral' && targetDoc.id!==mapping.targetId) || button.target!==mapping.targetId) {await answer('Кнопка недоступна');return;}
   await answer();
   const c=compile(targetDoc);
+  await prepareEmoji(c.rich_message,api);
   const document=button.action==='screen'?'main':'ephemeral';
   if(fromEphemeral && (view || button.action==='screen')){
     await api('editEphemeralMessageText',{chat_id:chatId,receiver_user_id:q.from.id,ephemeral_message_id:ephId,rich_message:c.rich_message},c.files);

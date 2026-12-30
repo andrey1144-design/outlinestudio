@@ -7,6 +7,8 @@ import { resolve } from 'node:path';
 import { db, dataDir, getProject, listProjects, newProject, saveProject, history, seed, id, now } from './db.js';
 import { validateContent } from './validation.js';
 import { checkChannel, configured, poll, processUpdate, publish, syncPublication, telegram, TelegramError } from './telegram.js';
+import { richText } from '../shared/rich.js';
+import { emojiNodes } from '../shared/emoji.js';
 
 const app=express();
 app.disable('x-powered-by');
@@ -81,6 +83,20 @@ app.post('/api/emoji-pack',route(async(req,res)=>{
   const pack=await telegram('getStickerSet',{name:match[1]});
   if(pack.sticker_type!=='custom_emoji')throw new Error('Это не набор премиум-эмодзи');
   res.json({name:pack.name,title:pack.title,items:pack.stickers.filter((s:any)=>/^\d{1,20}$/.test(s.custom_emoji_id||'')).slice(0,200).map((s:any)=>({id:s.custom_emoji_id,emoji:s.emoji||'🙂'}))});
+}));
+app.post('/api/emoji-check',route(async(req,res)=>{
+  const p=getProject(String(req.body?.projectId||''));if(!p)throw new Error('Проект не найден');
+  const nodes=[p.main,p.ephemeral].filter(Boolean).flatMap(d=>d!.blocks.flatMap(b=>[
+    ...emojiNodes(richText(b.html||'')),
+    ...(b.emojiId?[{type:'custom_emoji' as const,custom_emoji_id:b.emojiId,alternative_text:'🙂'}]:[])
+  ]));
+  const ids=[...new Set(nodes.map(n=>n.custom_emoji_id))],alts=new Map<string,string>();
+  for(let i=0;i<ids.length;i+=200){
+    const stickers=await telegram('getCustomEmojiStickers',{custom_emoji_ids:ids.slice(i,i+200)});
+    for(const s of stickers||[])if(s.custom_emoji_id&&s.emoji)alts.set(s.custom_emoji_id,s.emoji);
+  }
+  res.json({total:nodes.length,unique:ids.length,found:nodes.filter(n=>alts.has(n.custom_emoji_id)).length,
+    differentAlternatives:nodes.filter(n=>alts.has(n.custom_emoji_id)&&alts.get(n.custom_emoji_id)!==n.alternative_text).length});
 }));
 app.post('/api/projects',route((req,res)=>{
   const name=typeof req.body.name==='string'?req.body.name.trim().slice(0,120):'Новый проект';

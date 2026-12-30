@@ -307,7 +307,7 @@ function App(){
       try{
         const job=await api('/projects/'+id+'/sync-status');
         if(job.version!==version)continue;
-        if(job.state==='done'){setSyncState('В Telegram обновлено');return;}
+        if(job.state==='done'){setSyncState(job.detail||'В Telegram обновлено');if(job.detail)notify(job.detail);return;}
         if(job.state==='error'){setSyncState('Ошибка Telegram: '+job.detail);notify('Не удалось обновить пост: '+job.detail);return;}
         if(job.state==='pending'||job.state==='running')setSyncState('Обновление в Telegram…');
         else return;
@@ -343,9 +343,9 @@ function App(){
     setSyncState('Обновление в Telegram…');
     const task=queue.current.catch(()=>{}).then(async()=>{
       if(latest.current?.id!==entry.projectId||revision.current!==rev)return;
-      await api('/sync','POST',{publicationId:entry.id});
+      const result=await api('/sync','POST',{publicationId:entry.id});
       synced.current.set(entry.id,dirty.current.get(entry.projectId)??rev);
-      if(revision.current===rev){setSyncState('В Telegram обновлено');setState(s=>s?{...s,projects:s.projects.map(p=>p.id===entry.projectId?{...p,status:'published'}:p)}:s);}
+      if(revision.current===rev){setSyncState(result.emojiWarning||'В Telegram обновлено');if(result.emojiWarning)notify(result.emojiWarning);setState(s=>s?{...s,projects:s.projects.map(p=>p.id===entry.projectId?{...p,status:'published'}:p)}:s);}
     });
     queue.current=task;
     try{await task;}catch(e){setSyncState('Ошибка обновления Telegram');notify((e as Error).message);throw e;}
@@ -535,8 +535,8 @@ function App(){
     try {await persist();const r=await api('/publish','POST',{projectId:selected,chatId:channel});
       localStorage.setItem('rich-channel',channel);
       setState(s=>s?{...s,history:[r,...s.history],projects:s.projects.map(p=>p.id===selected?{...p,status:'published'}:p)}:s);
-      setResult('Опубликовано · message_id '+r.messageId);
-      synced.current.set(r.id,revision.current);setSyncState('В Telegram опубликовано');
+      setResult('Опубликовано · message_id '+r.messageId+(r.emojiWarning?'\n'+r.emojiWarning:''));
+      synced.current.set(r.id,revision.current);setSyncState(r.emojiWarning||'В Telegram опубликовано');
     }catch(e){setResult('Ошибка: '+(e as Error).message);}finally{setBusy(false);}
   }
   const openNew=()=>{setName('');setModal('new');};
@@ -677,6 +677,7 @@ function App(){
         <div className="settings-card"><div className="project-heading-icon"><Bot size={20}/></div><h2>Telegram-бот</h2><p>Токен хранится на сервере в переменной TELEGRAM_BOT_TOKEN файла .env. После изменения перезапустите сервер.</p>
         <div className="setting-status"><ShieldCheck size={17}/> {state?.telegram.configured?'Токен настроен на сервере':'Токен не настроен'}</div>
         <button className="secondary" disabled={busy} onClick={()=>void checkConnection(false)}>Проверить подключение</button>
+        <button className="secondary" disabled={busy||!project} onClick={()=>{if(!project)return;setBusy(true);api('/emoji-check','POST',{projectId:project.id}).then(r=>setResult('Премиум-эмодзи в черновике: '+r.total+'; найдены в Telegram: '+r.found+'; альтернативный символ исправляется при отправке: '+r.differentAlternatives+'. Для канала боту требуется доступ через Fragment.')).catch(e=>setResult(e.message)).finally(()=>setBusy(false));}}>Проверить премиум-эмодзи</button>
         {state?.telegram.mode==='webhook'&&<button className="secondary" disabled={busy||!state.telegram.configured} onClick={()=>void setupWebhook()}>Установить webhook</button>}
         {state?.telegram.mode==='webhook'&&<button className="secondary" disabled={busy||!state.telegram.configured} onClick={()=>{setBusy(true);api('/telegram/miniapp','POST',{}).then(()=>setResult('Кнопка «Студия» добавлена в меню бота')).catch(e=>setResult(e.message)).finally(()=>setBusy(false));}}>Подключить Mini App к боту</button>}
         {state?.telegram.mode==='webhook'&&<button className="secondary" onClick={()=>{setBusy(true);api('/telegram/diagnostics').then(r=>setResult(r.events.length?r.events.map((e:any)=>e.created_at+' · '+e.stage+' · '+e.detail).join('\n'):'Нажмите кнопку экрана в Telegram и повторите проверку.')).catch(e=>setResult(e.message)).finally(()=>setBusy(false));}}>Диагностика экранов</button>}
@@ -709,6 +710,7 @@ function App(){
       <div className="modal-head"><h2>{modal==='new'?'Новый проект':modal==='rename'?'Переименовать проект':modal==='publish'?'Публикация в Telegram':'Справка'}</h2><button className="icon-btn" onClick={()=>setModal(null)}><X size={19}/></button></div>
       {(modal==='new'||modal==='rename')&&<><label className="field">Название проекта<input autoFocus value={name} onChange={e=>setName(e.target.value)} onKeyDown={e=>{if(e.key==='Enter')void (modal==='new'?createProject():rename());}}/></label><button className="primary" disabled={!name.trim()||busy} onClick={()=>void (modal==='new'?createProject():rename())}>{modal==='new'?'Создать проект':'Сохранить'}</button></>}
       {modal==='publish'&&<><p>Отправьте основной пост в канал. Персональные сообщения будут доступны по связанным кнопкам.</p>
+        {project?.main.blocks.some(b=>b.emojiId||b.html?.includes('data-emoji-id='))&&<div className="warning">Для премиум-эмодзи в канале Telegram требует дополнительное имя бота, приобретённое на Fragment. Без этого Telegram может показать обычные символы. <a href="https://core.telegram.org/bots/api#formatting-options" target="_blank" rel="noreferrer">Правила Telegram</a></div>}
         <p>Для переходов между экранами добавляется браузерная ссылка. Любой, у кого есть ссылка, сможет открыть соответствующий экран.</p>
         <label className="field">Проект<select value={selected} onChange={e=>{const p=state?.projects.find(x=>x.id===e.target.value);if(p)void selectProject(p);}}>{state?.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
         <label className="field">ID или username канала<input value={channel} onChange={e=>setChannel(e.target.value)} placeholder="@username или -100…"/></label>
