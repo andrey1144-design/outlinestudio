@@ -2,6 +2,7 @@ import { blockTypes, type Project, type Post, type Block } from '../shared/model
 import { richText, plainText, safeUrl } from '../shared/rich.js';
 import { emojiNodes, applyEmojiAlternatives, emojiDeliveryWarning } from '../shared/emoji.js';
 import { navigationData, navigationKey } from '../shared/navigation.js';
+import { richButtonRow } from '../shared/button-layout.js';
 import { textTypes, mediaTypes, galleryTypes, extraFields, extraBlock, listItems } from '../shared/blocks.js';
 
 interface Statement {
@@ -249,7 +250,7 @@ async function compile(e:Env,post:Post,origin:string,source:Project,nativeNaviga
   let row:any[]=[];let nativeRow:any[]=[];const keyboard:any[][]=[];let count=0;let length=0;
   const flush=()=>{if(row.length){
     if(nativeNavigation)keyboard.push(nativeRow);
-    else blocks.push({type:'buttons',buttons:row,align:'left'});
+    else blocks.push(richButtonRow(row));
     row=[];nativeRow=[];
   }};
   for(const b of post.blocks){

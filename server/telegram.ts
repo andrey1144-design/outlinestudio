@@ -5,6 +5,7 @@ import { richText, safeUrl } from './validation.js';
 import type { Post, Project } from '../shared/model.js';
 import { textTypes, mediaTypes, galleryTypes, extraBlock, listItems } from '../shared/blocks.js';
 import { emojiNodes, applyEmojiAlternatives, emojiDeliveryWarning } from '../shared/emoji.js';
+import { richButtonRow } from '../shared/button-layout.js';
 
 export class TelegramError extends Error {
   constructor(message:string, public code=502) { super(message); }
@@ -64,7 +65,7 @@ export function compile(post:Post):{rich_message:{blocks:any[]},files:Map<string
   if(post.blocks.reduce((n,b)=>n+Array.from(plainText(b.html||'')).length+Array.from(b.label||'').length+Array.from(b.caption||'').length,0)>32768)
     throw new Error('Текст превышает лимит Telegram в 32768 символов');
   let row:any[]=[];
-  const flush=()=>{ if(row.length){blocks.push({type:'buttons',buttons:row,align:'left'});row=[];} };
+  const flush=()=>{ if(row.length){blocks.push(richButtonRow(row));row=[];} };
   for(const b of post.blocks){
     if(b.type==='button'){
       const label=b.label?.trim();

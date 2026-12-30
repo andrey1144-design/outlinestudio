@@ -74,7 +74,9 @@ test('Локальный редактор и приватная цепочка T
     const rich=JSON.parse(send.body.get('rich_message') as string);
     assert.equal(rich.blocks[0].text.type,'bold');
     assert.equal(rich.blocks[1].photo.media,'attach://file0');
-    const data=rich.blocks[2].buttons[0].callback_data;
+    assert.equal(rich.blocks[2].type,'paragraph');
+    assert.equal(rich.blocks[2].text[0].type,'button');
+    const data=rich.blocks[2].text[0].button.callback_data;
     assert.match(data,/^rp:[0-9a-f]{32}$/);
     const query={id:'query1',from:{id:123},data,message:{chat:{id:-1001234567890},message_id:12}};
     calls.length=0;
