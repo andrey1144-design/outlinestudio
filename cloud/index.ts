@@ -36,11 +36,11 @@ async function mediaBlob(e:Env,key:string):Promise<Blob|null>{
   });
   return new Blob(chunks,{type:info.mime});
 }
-async function emojiBlob(e:Env,id:string,animated=false):Promise<Blob>{
+async function emojiBlob(e:Env,id:string,animated=false,knownSticker?:any):Promise<Blob>{
   const key=(animated?'emoji-asset:':'emoji:')+id;
   const cached=await mediaBlob(e,key);if(cached)return cached;
-  const stickers=await tg(e,'getCustomEmojiStickers',{custom_emoji_ids:[id]});
-  const sticker=stickers?.[0];if(!sticker)fail('Премиум-эмодзи не найден');
+  const sticker=knownSticker||(await tg(e,'getCustomEmojiStickers',{custom_emoji_ids:[id]}))?.[0];
+  if(!sticker)fail('Премиум-эмодзи не найден');
   const file=await tg(e,'getFile',{file_id:animated?sticker.file_id:sticker.thumbnail?.file_id||(!sticker.is_animated&&!sticker.is_video?sticker.file_id:'')});
   if(!file?.file_path)fail('Изображение эмодзи недоступно');
   const response=await fetch('https://api.telegram.org/file/bot'+e.TELEGRAM_BOT_TOKEN+'/'+file.file_path,{signal:AbortSignal.timeout(9000)});
@@ -534,6 +534,28 @@ export default {
         if(emoji&&req.method==='GET'){
           const blob=await emojiBlob(e,emoji[1],url.searchParams.get('animated')==='1');
           return new Response(blob,{headers:{'Content-Type':blob.type,'Cache-Control':'private, max-age=86400','X-Content-Type-Options':'nosniff'}});
+        }
+        if(path==='/api/emoji-previews'&&req.method==='POST'){
+          const body=await req.json() as any;
+          if(!Array.isArray(body.ids)||body.ids.length>32||body.ids.some((id:unknown)=>typeof id!=='string'||!/^\d{1,20}$/.test(id)))fail('Некорректные ID эмодзи');
+          const ids=[...new Set<string>(body.ids)];
+          if(!ids.length)return json({items:[]});
+          const stickers=await tg(e,'getCustomEmojiStickers',{custom_emoji_ids:ids});
+          const byId=new Map<string,any>((stickers||[]).map((s:any)=>[s.custom_emoji_id,s]));
+          const items:{id:string;url:string;animated:boolean}[]=[];
+          let cursor=0;
+          await Promise.all(Array.from({length:Math.min(4,ids.length)},async()=>{
+            while(cursor<ids.length){
+              const id=ids[cursor++],sticker=byId.get(id);if(!sticker)continue;
+              try{
+                const original=await mediaBlob(e,'emoji-asset:'+id);
+                const image=original?.type.startsWith('image/')?original:await emojiBlob(e,id,false,sticker);
+                if(image.size>256*1024)continue;
+                items.push({id,url:'data:'+image.type+';base64,'+encode(new Uint8Array(await image.arrayBuffer())),animated:!!(sticker.is_animated||sticker.is_video)});
+              }catch{/* individual emoji can be retried separately */}
+            }
+          }));
+          return json({items});
         }
         if(path==='/api/emoji-pack'&&req.method==='POST'){
           const body=await req.json() as any;

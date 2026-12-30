@@ -1,10 +1,11 @@
-import React, { useDeferredValue, useEffect, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Layers3, LayoutGrid, PenLine, History, Settings2, Plus, ChevronRight, ChevronDown, Send, Eye, FileText, LockKeyhole, Check, Cloud, CircleHelp, MoreHorizontal, GripVertical, Heading, Type, Quote, List, Code2, Minus, Image as ImageIcon, Video, AudioLines, MousePointer2, Bold, Italic, Underline, Strikethrough, Link2, ArrowUp, ArrowDown, Trash2, Upload, ExternalLink, ShieldCheck, X, Menu, AlertCircle, Smartphone, Search, Bot, ChevronLeft, MoreVertical, ArrowUpDown, Paperclip, Smile, AlignLeft, Undo2, Redo2, Table2, Sigma } from 'lucide-react';
 import type { Block, BlockType, Project, Publication } from '../shared/model.js';
 import { textTypes, mediaTypes, galleryTypes } from '../shared/model.js';
 import { EmojiKeyboard, type EmojiChoice } from './EmojiKeyboard.js';
 import { GalleryEditor } from './GalleryEditor.js';
+import { emojiPreview } from './emojiPreview.js';
 import './style.css';
 import './composer.css';
 
@@ -45,20 +46,25 @@ function decorateEmoji(root:HTMLElement,shareToken?:string){
   const observer=typeof IntersectionObserver!=='undefined'?new IntersectionObserver(entries=>{
     for(const entry of entries)if(entry.isIntersecting){observer?.unobserve(entry.target);load(entry.target as HTMLElement);}
   },{rootMargin:'150px'}):undefined;
-  function load(node:HTMLElement){
+  async function load(node:HTMLElement){
     const id=node.dataset.emojiId||'';if(!/^\d{1,20}$/.test(id))return;
     const path=shareToken?'/shared-emoji/'+shareToken+'/'+id:'/api/emoji/'+id;
-    const showImage=(url:string)=>{if(active&&node.isConnected){node.style.backgroundImage='url("'+url+'")';node.classList.add('emoji-image');}};
+    const showImage=(url:string)=>{if(active&&node.isConnected){node.style.backgroundImage='url("'+url+'")';node.classList.remove('emoji-pending','emoji-unavailable');node.classList.add('emoji-image');}};
+    const preview=shareToken?null:await emojiPreview(id,initData);
+    if(!active||!node.isConnected)return;
+    if(preview){showImage(preview.url);if(!preview.animated)return;}
     const asset=acquireResource(path+'?animated=1');handles.push(asset);
     asset.promise.then(async assetUrl=>{
         if(!active||!node.isConnected)return;
         const blob=await (await fetch(assetUrl)).blob();
         if(!active||!node.isConnected)return;
         if(blob.type.startsWith('image/')){showImage(assetUrl);return;}
+        node.classList.remove('emoji-pending');
         node.classList.add('emoji-image');
         const layer=document.createElement('span');layer.className='emoji-render';layer.contentEditable='false';layer.setAttribute('aria-hidden','true');
         if(blob.type==='video/webm'){
           const video=document.createElement('video');video.src=assetUrl;video.muted=true;video.loop=true;video.autoplay=true;video.playsInline=true;layer.append(video);node.append(layer);
+          video.addEventListener('loadeddata',()=>{node.style.backgroundImage='';},{once:true});
           cleanups.push(()=>layer.remove());
         }else if(blob.type==='application/x-tgsticker'&&typeof DecompressionStream!=='undefined'){
           const data=await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).json();
@@ -66,6 +72,7 @@ function decorateEmoji(root:HTMLElement,shareToken?:string){
           if(!active||!node.isConnected)return;
           node.append(layer);
           const animation=player.loadAnimation({container:layer,renderer:'svg',loop:true,autoplay:true,animationData:data,rendererSettings:{preserveAspectRatio:'xMidYMid meet'}});
+          animation.addEventListener('DOMLoaded',()=>{node.style.backgroundImage='';});
           cleanups.push(()=>{animation.destroy();layer.remove();});
         }else{
           node.classList.remove('emoji-image');
@@ -73,25 +80,27 @@ function decorateEmoji(root:HTMLElement,shareToken?:string){
         }
     }).catch(()=>{
       if(!active)return;
+      if(preview)return;
       node.classList.remove('emoji-image');
       const thumb=acquireResource(path);handles.push(thumb);
-      thumb.promise.then(showImage).catch(()=>{if(active)node.classList.add('emoji-unavailable');});
+      thumb.promise.then(showImage).catch(()=>{if(active){node.classList.remove('emoji-pending');node.classList.add('emoji-unavailable');}});
     });
   }
   for(const node of root.querySelectorAll<HTMLElement>('[data-emoji-id]')){
+    node.dataset.emojiAlt=node.textContent?.slice(0,32)||'🙂';node.classList.add('emoji-pending');
     if(observer)observer.observe(node);else load(node);
-    cleanups.push(()=>{node.querySelector('.emoji-render')?.remove();node.style.backgroundImage='';node.classList.remove('emoji-image','emoji-unavailable');});
+    cleanups.push(()=>{node.querySelector('.emoji-render')?.remove();node.style.backgroundImage='';node.classList.remove('emoji-image','emoji-unavailable','emoji-pending');delete node.dataset.emojiAlt;});
   }
   return ()=>{active=false;observer?.disconnect();cleanups.forEach(f=>f());handles.forEach(h=>h.release());};
 }
 function Formatted({html,className,shareToken}:{html:string;className?:string;shareToken?:string}){
   const ref=useRef<HTMLDivElement>(null);
-  useEffect(()=>ref.current?decorateEmoji(ref.current,shareToken):undefined,[html,shareToken]);
+  useLayoutEffect(()=>ref.current?decorateEmoji(ref.current,shareToken):undefined,[html,shareToken]);
   return <div ref={ref} className={className} dangerouslySetInnerHTML={{__html:cleanHtml(html)}}/>;
 }
 function EmojiIcon({id,shareToken,alt='🙂'}:{id:string;shareToken?:string;alt?:string}){
   const ref=useRef<HTMLSpanElement>(null);
-  useEffect(()=>ref.current?decorateEmoji(ref.current,shareToken):undefined,[id,shareToken]);
+  useLayoutEffect(()=>ref.current?decorateEmoji(ref.current,shareToken):undefined,[id,shareToken,alt]);
   return /^\d{1,20}$/.test(id)?<span ref={ref}><span data-emoji-id={id}>{alt}</span></span>:null;
 }
 function PrivateMedia({src,kind='image',alt=''}:{src:string;kind?:'image'|'video'|'audio'|'document';alt?:string}){
@@ -134,7 +143,7 @@ function cleanHtml(html:string):string {
     for(const child of [...node.children]){
       const customId=child.getAttribute('data-emoji-id');
       if(customId&&/^\d{1,20}$/.test(customId)){
-        const copy=child.textContent?.slice(0,32)||'🙂';
+        const copy=child.getAttribute('data-emoji-alt')||child.textContent?.slice(0,32)||'🙂';
         const span=doc.createElement('span');span.dataset.emojiId=customId;span.contentEditable='false';span.textContent=copy;
         child.replaceWith(span);continue;
       }
@@ -171,10 +180,11 @@ function RichText({block,onChange,onFocus,activeRef}:{block:Block;onChange:(html
   const ref=useRef<HTMLDivElement>(null);
   const cleanup=useRef<()=>void>(()=>{});
   const refresh=()=>{cleanup.current();if(ref.current)cleanup.current=decorateEmoji(ref.current);};
-  useEffect(()=>{
+  useLayoutEffect(()=>{
     if(ref.current&&document.activeElement!==ref.current){
       const html=cleanHtml(block.html||'');
-      if(cleanHtml(ref.current.innerHTML)!==html){ref.current.innerHTML=html;refresh();}
+      if(cleanHtml(ref.current.innerHTML)!==html){cleanup.current();ref.current.innerHTML=html;}
+      refresh();
     }
   },[block.id,block.html]);
   useEffect(()=>()=>cleanup.current(),[block.id]);
@@ -223,6 +233,12 @@ function App(){
   const loadedAt=useRef(new Map<string,number>());
   const pendingProjects=useRef(new Map<string,Promise<Project>>());
   const project=state?.projects.find(p=>p.id===selected);
+  const previewIds=[...new Set([project?.main,project?.ephemeral].flatMap(d=>(d?.blocks||[]).flatMap(b=>[
+    ...[...(b.html||'').matchAll(/data-emoji-id="(\d{1,20})"/g)].map(m=>m[1]),...(b.emojiId?[b.emojiId]:[])
+  ])))].join(',');
+  useEffect(()=>{
+    if(previewIds)for(const id of previewIds.split(','))void emojiPreview(id,initData);
+  },[previewIds]);
   const previewProject=useDeferredValue(project);
   const previewProjects=useDeferredValue(state?.projects);
   const current=project?.[doc];
@@ -236,12 +252,17 @@ function App(){
     setEmojiOpen(!emojiOpen);
   }
   useEffect(()=>{
-    if(!emojiOpen)return;
     const viewport=window.visualViewport;
-    const resize=()=>document.documentElement.style.setProperty('--visual-bottom',Math.max(0,window.innerHeight-(viewport?.height||window.innerHeight)-(viewport?.offsetTop||0))+'px');
-    resize();viewport?.addEventListener('resize',resize);viewport?.addEventListener('scroll',resize);
-    return ()=>{viewport?.removeEventListener('resize',resize);viewport?.removeEventListener('scroll',resize);document.documentElement.style.removeProperty('--visual-bottom');};
-  },[emojiOpen]);
+    const resize=()=>{
+      const height=viewport?.height||window.innerHeight,top=viewport?.offsetTop||0;
+      const style=document.documentElement.style;
+      style.setProperty('--app-vh',height+'px');
+      style.setProperty('--visual-top',top+'px');
+      style.setProperty('--visual-bottom',Math.max(0,window.innerHeight-height-top)+'px');
+    };
+    resize();window.addEventListener('resize',resize);viewport?.addEventListener('resize',resize);viewport?.addEventListener('scroll',resize);
+    return ()=>{window.removeEventListener('resize',resize);viewport?.removeEventListener('resize',resize);viewport?.removeEventListener('scroll',resize);};
+  },[]);
   useEffect(()=>{
     const ready=()=>{telegramApp()?.ready?.();telegramApp()?.expand?.();};
     ready();window.addEventListener('telegram-sdk-ready',ready);
@@ -722,7 +743,7 @@ function App(){
         <label className="field">Проект<select value={selected} onChange={e=>{const p=state?.projects.find(x=>x.id===e.target.value);if(p)void selectProject(p);}}>{state?.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
         <label className="field">ID или username канала<input value={channel} onChange={e=>setChannel(e.target.value)} placeholder="@username или -100…"/></label>
         <div className="publish-summary"><Eye size={16}/> {project?.main.blocks.length} блоков · {project?.ephemeral?'с эфемерным сообщением':'без эфемерного сообщения'}</div>
-        <div className="publish-preview"><strong>Предпросмотр публикации</strong>{project?.main.blocks.slice(0,4).map(b=>b.type==='image'&&b.src?<PrivateMedia key={b.id} src={b.src}/>:b.html?<div key={b.id} dangerouslySetInnerHTML={{__html:cleanHtml(b.html)}}/>:null)}</div>
+        <div className="publish-preview"><strong>Предпросмотр публикации</strong>{project?.main.blocks.slice(0,4).map(b=>b.type==='image'&&b.src?<PrivateMedia key={b.id} src={b.src}/>:b.html?<Formatted key={b.id} html={b.html}/>:null)}</div>
         {!state?.telegram.configured&&<div className="warning"><AlertCircle size={16}/> Настройте TELEGRAM_BOT_TOKEN в .env</div>}
         <div className="modal-actions"><button className="secondary" disabled={busy||!channel.trim()} onClick={()=>void checkConnection(true)}>Проверить канал</button><button className="primary" disabled={busy||!channel.trim()||!state?.telegram.configured} onClick={()=>void publishPost()}><Send size={16}/> {busy?'Отправка…':'Опубликовать'}</button></div>
         {result&&<div className="result">{result}</div>}</>}
